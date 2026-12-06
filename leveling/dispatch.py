@@ -7,20 +7,27 @@ import urllib.error
 import urllib.request
 
 from .dispatch_store import (
+    active_job,
     all_intervals,
     available_interval,
+    blocked_supports,
     effective_license,
     enqueue_message,
     init_schema,
+    job_by_id,
+    job_steps,
     latest_license,
     license_occupancy,
+    next_adj_seq,
     now,
+    occupying_job,
     remaining_travel,
     support_interval,
 )
 from .errors import ApiError
 from .model import canonical_pair, intervals_summary, require_int, require_interval, require_str, worst_distance
 from .ops import OpLog, canonical_fingerprint
+from .planner import NoSafePath, combination_count, plan_actions
 from .store import Context
 
 
@@ -97,6 +104,18 @@ class DispatchService:
             return self.receive_reports(body)
         if head == "messages" and len(parts) == 1 and method == "POST":
             return self.pump_messages(body)
+        if head == "adjustments" and len(parts) == 1 and method == "POST":
+            return self.start_adjustment(body)
+        if head == "adjustments" and len(parts) == 1 and method == "GET":
+            return 200, {"jobs": self.list_adjustments()}
+        if head == "adjustments" and len(parts) == 2 and method == "GET":
+            return 200, self.adjustment_view(parts[1])
+        if head == "adjustments" and len(parts) == 3 and method == "POST":
+            if parts[2] == "abort":
+                return self.abort_adjustment(parts[1], body)
+            if parts[2] == "retry":
+                return self.retry_adjustment(parts[1], body)
+            raise ApiError(404, "not_found", "无此接口")
         if head == "redirect" and len(parts) == 1 and method == "POST":
             return self.redirect_message(body)
         if head == "inbox" and len(parts) == 1 and method == "GET":
@@ -159,6 +178,15 @@ class DispatchService:
                     for code in (ca, cb):
                         if self.conn.execute("SELECT 1 FROM equipment WHERE code=?", (code,)).fetchone() is None:
                             raise ApiError(404, "unknown_support", f"约束引用了未登记的支点 {code}")
+                    job = occupying_job(self.conn)
+                    if job is not None:
+                        existing_c = self.conn.execute(
+                            "SELECT * FROM constraints WHERE a=? AND b=?", (ca, cb)
+                        ).fetchone()
+                        if existing_c is None or existing_c["max_diff"] != limit:
+                            raise ApiError(409, "adjustment_frozen",
+                                           "调姿作业期间机械限位与差高限制冻结，不能新增或修改约束",
+                                           details={"job_id": job["job_id"], "pair": [ca, cb]})
                     self.conn.execute(
                         "INSERT INTO constraints(a,b,max_diff) VALUES (?,?,?) "
                         "ON CONFLICT(a,b) DO UPDATE SET max_diff=excluded.max_diff",
@@ -281,6 +309,12 @@ class DispatchService:
                 eq = self.conn.execute("SELECT * FROM equipment WHERE code=?", (support,)).fetchone()
                 if eq is None:
                     raise ApiError(404, "unknown_support", f"支点 {support} 尚未登记")
+                job = occupying_job(self.conn)
+                if job is not None and support in blocked_supports(self.conn, job):
+                    raise ApiError(409, "adjustment_frozen",
+                                  "调姿作业期间该支点被冻结，不能签发新的普通许可",
+                                  details={"support": support, "job_id": job["job_id"],
+                                           "job_status": job["status"]})
                 if not (eq["machine_lo"] <= lo and hi <= eq["machine_hi"]):
                     raise ApiError(409, "outside_machine_range", f"许可区间超出支点 {support} 的机械限位",
                                   details={"support": support, "machine": [eq["machine_lo"], eq["machine_hi"]],
@@ -445,6 +479,14 @@ class DispatchService:
                 outcome = self._apply_event(station, ev)
                 if outcome is not None:
                     applied.append(outcome)
+        # 持久确认落库后再推进：下一步入队与推送都在锁外按“无在途才发”判定，
+        # 因此任何时刻至多一个作业动作在途。失败待中止的作业也需要 pump 回退。
+        job = occupying_job(self.conn)
+        if job is not None:
+            try:
+                self._pump_adjustment(job["job_id"])
+            except Exception:
+                pass
         return 200, {"acknowledged": applied, "confirmed_h": self._confirmed_h(station)}
 
     def _confirmed_h(self, station):
@@ -470,6 +512,12 @@ class DispatchService:
             raise ApiError(400, "invalid_event", "事件缺少 event_id")
         event_id = int(ev["event_id"])
         action = ev.get("action")
+        # 调姿动作不属于普通许可体系，走独立的作业状态机分支
+        if action in ("adj_move", "adj_reject"):
+            fresh = self._insert_log(station, ev)
+            if not fresh:
+                return None
+            return self._apply_adjustment_event(station, ev)
         permit_no = ev.get("permit_no")
         fresh = self._insert_log(station, ev)
         if not fresh:
@@ -660,6 +708,448 @@ class DispatchService:
             (status, json.dumps(merged, ensure_ascii=False), now(), op_id),
         )
 
+    # ---------- 调姿作业 ----------
+
+    def _adj_job_id(self, op_id):
+        digest = hashlib.sha256(f"adj|{op_id}".encode()).hexdigest()[:12]
+        return f"A-{digest}"
+
+    def _adj_msg_op(self, job_id, step_no):
+        return f"adj:{job_id}:{step_no}"
+
+    def _freeze_snapshot(self, order):
+        """开工时刻的安全快照：机械限位、约束、未参与点占用、直接邻居。"""
+        equipment = {
+            r["code"]: {"machine": [r["machine_lo"], r["machine_hi"]],
+                        "confirmed_h": r["confirmed_h"]}
+            for r in self.conn.execute("SELECT * FROM equipment")
+        }
+        constraints = [[c["a"], c["b"], c["max_diff"]]
+                       for c in self.conn.execute("SELECT * FROM constraints ORDER BY a, b")]
+        intervals = all_intervals(self.conn)
+        participants = set(order)
+        others = {code: list(bounds) for code, bounds in intervals.items()
+                  if code not in participants}
+        neighbors = set()
+        for a, b, _ in constraints:
+            if a in participants and b not in participants:
+                neighbors.add(b)
+            if b in participants and a not in participants:
+                neighbors.add(a)
+        return {"equipment": equipment, "constraints": constraints,
+                "others": others, "neighbors": sorted(neighbors)}
+
+    def start_adjustment(self, body):
+        op_id = require_str(body.get("op_id"), "op_id")
+        points = body.get("points")
+        if not isinstance(points, list) or not points:
+            raise ApiError(400, "invalid_points", "points 必须是非空数组")
+        default_step = body.get("max_step")
+        order, targets, max_steps = [], {}, {}
+        seen = set()
+        for item in points:
+            if not isinstance(item, dict):
+                raise ApiError(400, "invalid_points", "points 元素必须是对象")
+            code = require_str(item.get("support"), "support")
+            if code in seen:
+                raise ApiError(400, "duplicate_participants", f"支点 {code} 重复参与")
+            seen.add(code)
+            order.append(code)
+            targets[code] = require_int(item.get("target_h"), "target_h")
+            step = item.get("max_step", default_step)
+            if step is None:
+                raise ApiError(400, "missing_max_step",
+                               f"支点 {code} 缺少单次最大变化量", details={"support": code})
+            max_steps[code] = require_int(step, "max_step")
+            if max_steps[code] <= 0:
+                raise ApiError(400, "invalid_max_step",
+                               "单次最大变化量必须是正整数", details={"support": code})
+
+        def do():
+            ctx = Context(self.conn)
+            with ctx.tx():
+                if active_job(self.conn) is not None:
+                    raise ApiError(409, "adjustment_active",
+                                   "同一时间只允许一张调姿单运行",
+                                   details={"job_id": active_job(self.conn)["job_id"]})
+                if occupying_job(self.conn) is not None:
+                    stale = occupying_job(self.conn)
+                    raise ApiError(409, "adjustment_failed_open",
+                                   "上一张调姿单失败后尚未中止回退，不能开新单",
+                                   details={"job_id": stale["job_id"],
+                                            "status": stale["status"]})
+                machines, start = {}, {}
+                for code in order:
+                    eq = self.conn.execute(
+                        "SELECT * FROM equipment WHERE code=?", (code,)
+                    ).fetchone()
+                    if eq is None:
+                        raise ApiError(404, "unknown_support", f"支点 {code} 尚未登记")
+                    if effective_license(self.conn, code) is not None:
+                        raise ApiError(409, "license_open",
+                                       f"参与点 {code} 仍有未结束的普通许可，不能开工",
+                                       details={"support": code})
+                    machines[code] = (eq["machine_lo"], eq["machine_hi"])
+                    start[code] = eq["confirmed_h"]
+                    if not (eq["machine_lo"] <= targets[code] <= eq["machine_hi"]):
+                        raise ApiError(409, "outside_machine_range",
+                                       f"目标高度超出支点 {code} 的机械限位",
+                                       details={"support": code,
+                                                "machine": [eq["machine_lo"], eq["machine_hi"]],
+                                                "target_h": targets[code]})
+                combos = combination_count(order, machines)
+                if combos > 100000:
+                    raise ApiError(409, "state_space_too_large",
+                                   "参与点机械区间内整数高度组合数超过十万，不予规划",
+                                   details={"combinations": combos, "limit": 100000})
+                frozen = self._freeze_snapshot(order)
+                machines_t = {c: machines[c] for c in order}
+                start_t = tuple(start[c] for c in order)
+                goal_t = tuple(targets[c] for c in order)
+                try:
+                    actions = plan_actions(
+                        order, machines_t, start_t, goal_t, max_steps,
+                        {c: tuple(v) for c, v in frozen["others"].items()},
+                        [tuple(x) for x in frozen["constraints"]],
+                    )
+                except NoSafePath as exc:
+                    return ("rejected", {"reason": exc.reason, "message": exc.message,
+                                         "details": exc.details})
+                job_id = self._adj_job_id(op_id)
+                ts = now()
+                self.conn.execute(
+                    "INSERT INTO adjustment_jobs(job_id, op_id, status, supports, targets, max_steps,"
+                    " start_heights, frozen, plan, abort_requested, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,0,?,?)",
+                    (job_id, op_id, "executing", json.dumps(order, ensure_ascii=False),
+                     json.dumps(targets, ensure_ascii=False), json.dumps(max_steps, ensure_ascii=False),
+                     json.dumps(start, ensure_ascii=False),
+                     json.dumps(frozen, ensure_ascii=False, sort_keys=True),
+                     json.dumps(actions, ensure_ascii=False), ts, ts),
+                )
+                self._insert_forward_steps(job_id, actions)
+            # 事务提交后再推送，失败只影响消息状态，不影响作业落库
+            self._pump_adjustment(job_id)
+            final_row = job_by_id(self.conn, job_id)
+            final_view = self._job_view(final_row)
+            # 空计划会在 pump 中立即办结；其余情况返回 pending 由确认推进
+            done_status = "done" if final_row["status"] in ("completed", "aborted") else "pending"
+            return done_status, {"job": final_view, "plan": final_view["plan"],
+                                 "actions": len(actions)}
+
+        status, entry = self.ops.record(op_id, "start_adjustment", body, do)
+        if entry["status"] == "rejected":
+            # 规划失败：操作留痕，但不移动任何支点、不占用任何资源
+            raise ApiError(409, "no_safe_path",
+                           entry["result"].get("message", "没有安全路径"),
+                           details=entry["result"].get("details"),
+                           extra={"reason": entry["result"].get("reason")})
+        # 空计划在受理时即办结返回 200；需要现场动作的作业返回 202 异步推进
+        http_status = 200 if entry["status"] == "done" else 202
+        return http_status, entry
+
+    def _insert_forward_steps(self, job_id, actions):
+        for i, action in enumerate(actions, start=1):
+            self.conn.execute(
+                "INSERT INTO adjustment_steps(job_id, step_no, phase, support, from_h, to_h,"
+                " delta, max_step, state, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,'planned',?)",
+                (job_id, i, "forward", action["support"], action["from_h"], action["to_h"],
+                 action["delta"], action["max_step"], now()),
+            )
+
+    def _step_view(self, row):
+        return {
+            "step_no": row["step_no"], "phase": row["phase"], "support": row["support"],
+            "from_h": row["from_h"], "to_h": row["to_h"], "delta": row["delta"],
+            "max_step": row["max_step"], "state": row["state"],
+            "msg_op_id": row["msg_op_id"], "send_seq": row["send_seq"],
+            "event_id": row["event_id"], "note": row["note"],
+        }
+
+    def _job_view(self, row):
+        steps = [self._step_view(s) for s in job_steps(self.conn, row["job_id"])]
+        confirmed = [s for s in steps if s["state"] == "confirmed"]
+        inflight = [s for s in steps if s["state"] == "inflight"]
+        planned = [s for s in steps if s["state"] == "planned"]
+        canceled = [s for s in steps if s["state"] == "canceled"]
+        rejected = [s for s in steps if s["state"] == "rejected"]
+        start_heights = json.loads(row["start_heights"])
+        targets = json.loads(row["targets"])
+        current_confirmed = dict(start_heights)
+        for s in confirmed:
+            current_confirmed[s["support"]] = s["to_h"]
+        back_at_start = all(current_confirmed[c] == h for c, h in start_heights.items())
+        return {
+            "job_id": row["job_id"], "op_id": row["op_id"], "status": row["status"],
+            "supports": json.loads(row["supports"]),
+            "targets": targets,
+            "max_steps": json.loads(row["max_steps"]),
+            "start_heights": start_heights,
+            "abort_requested": bool(row["abort_requested"]),
+            "abort_op_id": row["abort_op_id"],
+            "fail_reason": json.loads(row["fail_reason"]) if row["fail_reason"] else None,
+            "plan": json.loads(row["plan"]) if row["plan"] else [],
+            "steps": steps,
+            "counts": {"planned": len(planned), "confirmed": len(confirmed),
+                       "inflight": len(inflight), "canceled": len(canceled),
+                       "rejected": len(rejected)},
+            "confirmed_heights": current_confirmed,
+            "back_at_start": back_at_start,
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+        }
+
+    def adjustment_view(self, job_id):
+        row = job_by_id(self.conn, job_id)
+        if row is None:
+            raise ApiError(404, "unknown_adjustment", f"调姿单 {job_id} 不存在")
+        return self._job_view(row)
+
+    def list_adjustments(self):
+        rows = self.conn.execute("SELECT * FROM adjustment_jobs ORDER BY id").fetchall()
+        return [self._job_view(r) for r in rows]
+
+    def _enqueue_adj_message(self, job, step):
+        """把一个作业动作作为站端消息入队，返回消息行 id。"""
+        frozen = json.loads(job["frozen"])
+        eq = frozen["equipment"][step["support"]]
+        # step_no 在步骤落库时已按作业内全局单调分配，直接作为指令序号
+        msg_op = self._adj_msg_op(job["job_id"], step["step_no"])
+        payload = {
+            "op_id": msg_op, "kind": "adj_move", "job_id": job["job_id"],
+            "cmd_seq": step["step_no"], "support": step["support"],
+            "from_h": step["from_h"], "to_h": step["to_h"],
+            "delta": step["delta"], "max_step": step["max_step"],
+            "machine_lo": eq["machine"][0], "machine_hi": eq["machine"][1],
+        }
+        msg_id, send_seq = enqueue_message(
+            self.conn, step["support"], "adj_move", msg_op, msg_op, None, payload,
+        )
+        self.conn.execute(
+            "UPDATE adjustment_steps SET msg_op_id=?, send_seq=?, state='inflight', updated_at=?"
+            " WHERE id=?",
+            (msg_op, send_seq, now(), step["id"]),
+        )
+        return msg_id
+
+    def _pump_adjustment(self, job_id):
+        """推进一张调姿单：至多一个动作在途；中止时安排回退；到终态则释放占用。
+
+        状态判定、下一步入队全部在一个事务里完成并返回待投递消息；HTTP 推送放到
+        事务提交后。这样任何时刻只有一个作业动作可能在途，且每条消息都会真正投递。
+        """
+        ctx = Context(self.conn)
+        with ctx.tx():
+            deliveries = self._pump_adjustment_locked(job_id)
+        for msg_id, station in deliveries:
+            try:
+                self._deliver_message(msg_id, station)
+            except Exception:
+                pass
+        job = job_by_id(self.conn, job_id)
+        return {"job_id": job_id, "delivered": len(deliveries),
+                "terminal": job is None or job["status"] in ("completed", "aborted", "failed")}
+
+    def _create_rollback(self, job):
+        """从结清后的实际姿态安全回到开工姿态：逆序回放已确认的前进动作。"""
+        job_id = job["job_id"]
+        start_heights = json.loads(job["start_heights"])
+        confirmed = [s for s in job_steps(self.conn, job_id)
+                     if s["phase"] == "forward" and s["state"] == "confirmed"]
+        base_seq = next_adj_seq(self.conn, job_id)
+        rollback_rows = []
+        for k, s in enumerate(reversed(confirmed)):
+            rollback_rows.append((
+                job_id, base_seq + k, "rollback", s["support"],
+                s["to_h"], s["from_h"], s["from_h"] - s["to_h"],
+                s["max_step"], now(),
+            ))
+        self.conn.executemany(
+            "INSERT INTO adjustment_steps(job_id, step_no, phase, support, from_h, to_h,"
+            " delta, max_step, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            rollback_rows,
+        )
+        self.conn.execute(
+            "UPDATE adjustment_jobs SET status='rolling_back', updated_at=? WHERE job_id=?",
+            (now(), job_id),
+        )
+        # 没有任何已确认动作（中止在第一条动作结清前到达）：原地即开工姿态
+        if not rollback_rows:
+            view_job = job_by_id(self.conn, job_id)
+            self._finish_adjustment(view_job)
+
+    def _finish_adjustment(self, job):
+        """根据阶段把作业推进到 completed / aborted，并核对终态高度。"""
+        job_id = job["job_id"]
+        start_heights = json.loads(job["start_heights"])
+        targets = json.loads(job["targets"])
+        steps = job_steps(self.conn, job_id)
+        current = dict(start_heights)
+        for s in steps:
+            if s["state"] == "confirmed":
+                current[s["support"]] = s["to_h"]
+        if job["status"] == "rolling_back":
+            assert all(current[c] == h for c, h in start_heights.items())
+            new_status = "aborted"
+        else:
+            assert all(current[c] == targets[c] for c in targets)
+            new_status = "completed"
+        self.conn.execute(
+            "UPDATE adjustment_jobs SET status=?, updated_at=? WHERE job_id=?",
+            (new_status, now(), job_id),
+        )
+        if job["op_id"]:
+            self._finish_op(job["op_id"], "accepted" if new_status == "completed" else "aborted",
+                            {"job_id": job_id, "final_heights": current})
+
+    def abort_adjustment(self, job_id, body):
+        op_id = require_str(body.get("op_id"), "op_id")
+
+        def do():
+            ctx = Context(self.conn)
+            with ctx.tx():
+                job = job_by_id(self.conn, job_id)
+                if job is None:
+                    raise ApiError(404, "unknown_adjustment", f"调姿单 {job_id} 不存在")
+                if job["status"] in ("completed", "aborted"):
+                    return "done", {"job": self._job_view(job), "note": "作业已结束，中止幂等返回"}
+                # 失败作业也要能中止：转入 aborting，由 pump 把已确认的前进动作回退掉。
+                # 注意：绝不在此处置在途动作——它可能已经在站端执行，必须等真实结果
+                # 回报结清后再决定回退，不能凭超时猜定结果。
+                self.conn.execute(
+                    "UPDATE adjustment_jobs SET abort_requested=1, abort_op_id=?,"
+                    " status='aborting', updated_at=? WHERE job_id=?",
+                    (op_id, now(), job_id),
+                )
+                job = job_by_id(self.conn, job_id)
+                view = self._job_view(job)
+            self._pump_adjustment(job_id)
+            return "pending", {"job": view}
+
+        status, entry = self.ops.record(op_id, "abort_adjustment",
+                                        {"job_id": job_id}, do)
+        return 202 if status == "pending" else 200, entry
+
+    def retry_adjustment(self, job_id, body=None):
+        """重发在途/失败投递，或在重启后接着推进作业；不改变作业语义，天然幂等。"""
+        ctx = Context(self.conn)
+        with ctx.tx():
+            job = job_by_id(self.conn, job_id)
+            if job is None:
+                raise ApiError(404, "unknown_adjustment", f"调姿单 {job_id} 不存在")
+        result = self._pump_adjustment(job_id)
+        return 200, dict(result, job=self.adjustment_view(job_id))
+
+    # ---------- 调姿回报 ----------
+
+    def _apply_adjustment_event(self, station, ev):
+        """处理站端持久化后回报的 adj_move / adj_reject 事件。"""
+        job_id = ev.get("job_id")
+        cmd_seq = ev.get("cmd_seq")
+        event_id = int(ev["event_id"])
+        job = job_by_id(self.conn, job_id) if job_id else None
+        if job is None:
+            return {"event_id": event_id, "action": ev.get("action"),
+                    "status": "unknown_adjustment"}
+        step = self.conn.execute(
+            "SELECT * FROM adjustment_steps WHERE job_id=? AND step_no=?", (job_id, cmd_seq)
+        ).fetchone()
+        if step is None:
+            return {"event_id": event_id, "action": ev.get("action"),
+                    "status": "unknown_step", "job_id": job_id, "cmd_seq": cmd_seq}
+        if step["state"] == "confirmed":
+            return {"event_id": event_id, "action": ev.get("action"),
+                    "status": "duplicate", "job_id": job_id, "cmd_seq": cmd_seq}
+        action = ev.get("action")
+        to_h = ev.get("to_h")
+        if action == "adj_move":
+            if step["support"] != station or not isinstance(to_h, int) or isinstance(to_h, bool):
+                return {"event_id": event_id, "action": action, "status": "malformed"}
+            if to_h != step["to_h"]:
+                self._fail_adjustment(job, step, "unexpected_height",
+                                      {"expected": step["to_h"], "reported": to_h})
+                return {"event_id": event_id, "action": action, "status": "rejected",
+                        "job_id": job_id, "job_status": "failed"}
+            self.conn.execute(
+                "UPDATE adjustment_steps SET state='confirmed', event_id=?, note=?, updated_at=?"
+                " WHERE id=?",
+                (event_id, None, now(), step["id"]),
+            )
+            self.conn.execute(
+                "UPDATE equipment SET confirmed_h=?, confirmed_event=?, confirmed_at=?, updated_at=?"
+                " WHERE code=?",
+                (to_h, event_id, ev.get("at") or now(), now(), station),
+            )
+            outcome = {"event_id": event_id, "action": action, "status": "confirmed",
+                       "job_id": job_id, "cmd_seq": cmd_seq, "confirmed_h": to_h}
+        elif action == "adj_reject":
+            reason = ev.get("reason", "rejected")
+            self._fail_adjustment(job, step, reason, {
+                "expected_h": ev.get("expected_h"), "actual_h": ev.get("actual_h"),
+                "target_h": to_h,
+            })
+            outcome = {"event_id": event_id, "action": action, "status": "rejected",
+                       "job_id": job_id, "cmd_seq": cmd_seq, "reason": reason,
+                       "job_status": "failed"}
+        else:
+            return {"event_id": event_id, "action": action, "status": "ignored"}
+        # 事件已在锁内持久办结：顺势推进状态机（仍在同一事务里）
+        self._pump_adjustment_locked(job_id)
+        return outcome
+
+    def _fail_adjustment(self, job, step, reason, details):
+        self.conn.execute(
+            "UPDATE adjustment_steps SET state='rejected', note=?, updated_at=? WHERE id=?",
+            (reason, now(), step["id"]),
+        )
+        self.conn.execute(
+            "UPDATE adjustment_jobs SET status='failed', fail_reason=?, updated_at=? WHERE job_id=?",
+            (json.dumps({"reason": reason, "details": details}, ensure_ascii=False),
+             now(), job["job_id"]),
+        )
+
+    def _pump_adjustment_locked(self, job_id):
+        """事务内推进作业，返回本次需要投递的 (message_id, station) 列表。
+
+        - 有在途动作：结果未知，绝不推进别的动作；只把这条在途消息再投一次
+          （站端按指令号幂等，重送不会重复升降）；
+        - 无在途且中止中：取消未开始的前进动作，生成回退路，转入回退阶段；
+        - 否则把下一个 planned 动作入队；全部确认则办结。
+        """
+        job = job_by_id(self.conn, job_id)
+        if job is None or job["status"] in ("completed", "aborted", "failed"):
+            return []
+        steps = job_steps(self.conn, job_id)
+        inflight = next((s for s in steps if s["state"] == "inflight"), None)
+        if inflight is not None:
+            msg = self.conn.execute(
+                "SELECT id, station FROM messages WHERE op_id=?",
+                (inflight["msg_op_id"],),
+            ).fetchone()
+            return [(msg["id"], msg["station"])] if msg is not None else []
+        if job["status"] == "aborting":
+            # 中止受理后，所有还没开始的前进动作一律取消，不再发出
+            self.conn.execute(
+                "UPDATE adjustment_steps SET state='canceled', note='aborted before start',"
+                " updated_at=? WHERE job_id=? AND phase='forward' AND state='planned'",
+                (now(), job_id),
+            )
+            self._create_rollback(job)
+            job = job_by_id(self.conn, job_id)
+            if job["status"] in ("completed", "aborted", "failed"):
+                return []
+        nxt = next((s for s in job_steps(self.conn, job_id)
+                    if s["state"] == "planned"), None)
+        if nxt is None:
+            self._finish_adjustment(job)
+            return []
+        # 中止后只允许回退动作，任何前进动作都不得再发
+        if job["abort_requested"] and nxt["phase"] == "forward":
+            return []
+        msg_id = self._enqueue_adj_message(job, nxt)
+        return [(msg_id, nxt["support"])]
+
     # ---------- 消息投递 ----------
 
     def _station_url(self, station):
@@ -729,8 +1219,14 @@ class DispatchService:
                 urls[row["station"]] = url
             ok = self._deliver_message(row["id"], row["station"], url)
             (delivered if ok else failed).append(row["op_id"])
+        # 重发后顺手推进调姿状态机（在途消息可能借这次重发拿到持久确认）
+        job = occupying_job(self.conn)
+        adj = None
+        if job is not None and (only is None or only in json.loads(job["supports"])):
+            adj = self._pump_adjustment(job["job_id"])
         return 200, {"attempted": len(rows), "delivered": delivered, "failed": failed,
-                     "pending": len(self.list_messages(status="pending"))}
+                     "pending": len(self.list_messages(status="pending")),
+                     "adjustment": adj}
 
     def redirect_message(self, body):
         """允许测试或运维把某站的消息改投到别的地址（如恢复后的新端口）。"""
@@ -801,6 +1297,10 @@ class DispatchService:
                 result = dict(result, license=license_view(lic), license_status=lic["status"])
                 if row["status"] in ("accepted", "rejected") and lic["status"] in ("shortened", "closed"):
                     result["effective"] = "accepted"
+        if row["title"] == "start_adjustment" and result and result.get("job", {}).get("job_id"):
+            job = job_by_id(self.conn, result["job"]["job_id"])
+            if job is not None:
+                result = dict(result, job=self._job_view(job))
         return {"op_id": op_id, "status": row["status"], "version": row["version"],
                 "result": result}
 
@@ -808,6 +1308,9 @@ class DispatchService:
         supports = []
         for code in [r["code"] for r in self.conn.execute("SELECT code FROM equipment ORDER BY code")]:
             supports.append(self.support_state(code))
+        job = occupying_job(self.conn)
         return {"supports": supports, "constraints": self.constraints(),
                 "licenses": self.list_licenses(), "messages": self.list_messages(),
-                "events": self.list_events()}
+                "events": self.list_events(),
+                "active_adjustment": self._job_view(job) if job is not None else None,
+                "adjustments": self.list_adjustments()}

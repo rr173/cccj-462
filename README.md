@@ -106,6 +106,10 @@ max(|la-hb|, |lb-ha|)
 | GET | `/state` | 汇总：每站最后核实高度、可新签发区间、许可剩余、未办结收回、升降记录 |
 | GET | `/ops/{op_id}` | 按操作号查回原结果（含最新许可状态） |
 | POST | `/redirect` | `{op_id, station, url}` 换站端地址（重启/换端口后） |
+| POST | `/adjustments` | 开工调姿单（见下节）；无安全路径返回 `409 no_safe_path`，空计划立即 `200` |
+| GET | `/adjustments` `/adjustments/{job_id}` | 调姿单列表 / 单张进度（计划、在途、已确认、回退） |
+| POST | `/adjustments/{job_id}/abort` | `{op_id}` 值班员中止，结清在途动作后安全回退到开工姿态 |
+| POST | `/adjustments/{job_id}/retry` | 等待/重试投递并接续推进；不猜结果、幂等 |
 
 ### 现场站
 
@@ -132,6 +136,81 @@ max(|la-hb|, |lb-ha|)
 | `outside_license`（站端） | 目标不在本地许可区间，高度不变 |
 | `recall_pending` / `op_id_conflict` | 已有未办结收回 / 同一操作号内容不一致 |
 | `keep_outside_license` | 保留区间不在现有许可内 |
+| `no_safe_path` | 调姿目标无安全路径（附 `reason` 与冲突细节，不移动任何支点） |
+| `adjustment_active` / `adjustment_failed_open` | 已有作业在跑 / 上一张失败单尚未中止回退 |
+| `adjustment_frozen` | 作业期间该支点或差高限制被冻结，不能新签许可/改约束 |
+| `state_space_too_large` | 参与点整数高度组合数超过十万 |
+| `unknown_adjustment` | 调姿单不存在 |
+
+## 调姿作业（整体改高度）
+
+找平后调度员可让若干**支点整体调到另一组高度**。调度台在参与点的整数联合
+状态空间里用 BFS 求**动作数最少**的安全方案并实际驱动现场站执行；同样短的
+方案按固定次序任选一个。
+
+### 开工
+
+```bash
+curl -s localhost:18080/adjustments -X POST -H 'Content-Type: application/json' -d '{
+  "op_id": "adj-1",
+  "max_step": 1,
+  "points": [
+    {"support": "A", "target_h": 12},
+    {"support": "B", "target_h": 12, "max_step": 2}
+  ]
+}'
+```
+
+- `max_step` 可全局给，也可在每个点上覆盖；必须是正整数，每个动作步长非零且不超该点上限。
+- 参与点必须**已初始化、没有未结束的普通许可**，以调度台**已确认高度**开工。
+- 规划在开工时一次完成并**冻结机械限位与差高限制**。未参与点只在各自既有许可的
+  占用区间（开工快照）内活动，区间只会因缩短/结束而变小，因此按快照判定即覆盖
+  它们任意时刻的任意高度，**无需联系这些站**；已签出但领取未确认的行程同样计入。
+- 参与点机械区间内整数高度组合数超过**十万**拒绝规划；没有安全路径时返回
+  `409 no_safe_path`，说明原因（`target_not_safe` / `start_not_safe` /
+  `outside_machine_range` / `unreachable` 等），**不移动任何支点**。
+- 同一时间只运行一张调姿单。作业期间参与点及与它们有**直接差高限制**的点不能
+  新签普通许可（`409 adjustment_frozen`），其他点照常使用原接口；未参与点仍可在
+  原许可内自行升降。
+
+### 执行与“一次只有一个动作在途”
+
+每个动作是一条 `adj_move` 消息（带作业内单调 `cmd_seq`），现场站在本地持久、
+幂等执行：同一指令号重送回放原结果、**绝不重复升降**；更晚动作已受理时旧动作
+判 `stale`；步长越界、机械越界、开工高度不符都拒绝并保持原地，回报 `adj_reject`。
+
+调度台只有在某动作的持久确认（`adj_move` 事件）入账后才推进下一个动作，因此
+任何时刻至多一个动作可能在途。现场站不可达或确认丢失时只能**等待和重试**
+（`POST /adjustments/{job_id}/retry` 或 `POST /messages`），不靠超时猜结果。
+双方重启后凭各自库里的作业/指令/事件台账接着执行。
+
+### 查询进度
+
+`GET /adjustments/{job_id}` 的 `steps` 给出每个动作的 `phase`（`forward`/
+`rollback`）与 `state`：
+
+- `planned`：还在计划里、未发出；
+- `inflight`：已发出、**结果未知**（调度台不猜）；
+- `confirmed`：现场站已持久完成并确认；
+- `canceled` / `rejected`：中止时未开始而取消 / 站端拒绝。
+
+`counts` 汇总四类数量，`confirmed_heights` 是按确认动作推演出的当前姿态，
+`back_at_start` 表示是否已回到开工姿态，`status` 为
+`executing / aborting / rolling_back / failed / completed / aborted`。
+
+### 中止与安全回退
+
+```bash
+curl -s localhost:18080/adjustments/A-xxxx/abort -X POST \
+     -H 'Content-Type: application/json' -d '{"op_id": "abort-1"}'
+```
+
+受理后不再发新的前进动作；**已发出或可能已发出的在途动作仍按实际结果结清**。
+结清后把已确认的前进动作**逆序回放**回开工姿态（回退走的都是经过的安全状态，
+沿用同样的步长与安全边界），所有参与点都确认回到开工高度后才结束中止（`aborted`）
+并解除占用。回退期间同样一次只有一个动作在途。站端拒绝会让作业进入 `failed`
+并保持冻结，值班员中止后按同一回退流程收场。作业结束后普通许可按**最后确认的
+作业高度**办理。
 
 ## 演练场景（`python -m leveling.demo`）
 
@@ -154,6 +233,8 @@ tests/test_protocol.py       只起调度台，模拟不守规矩/不可靠的�
 tests/test_idempotency.py    站端消息重送去重与本地受理顺序
 tests/test_state_view.py     调度台能看到的关键状态
 tests/test_cross_process.py  真起 CLI 进程，验证独立库文件与进程重启
+tests/test_planner.py        调姿规划器：最短动作、交错移动、区间安全、无解说明
+tests/test_adjustment.py     调姿端到端：串行执行、冻结、失联中止回退、重启、幂等
 ```
 
 ## 文件结构
@@ -161,12 +242,13 @@ tests/test_cross_process.py  真起 CLI 进程，验证独立库文件与进程�
 ```
 leveling/
   model.py            区间数学与输入校验
+  planner.py          调姿最短安全路径规划（整数联合状态空间 BFS，纯函数）
   store.py            SQLite 连接/事务
   ops.py              操作号幂等簿
-  dispatch_store.py   调度台表结构与区间判定
-  dispatch.py         调度台服务
-  station_store.py    现场站表结构
-  station.py          现场站服务
+  dispatch_store.py   调度台表结构与区间判定（含调姿单/步骤表）
+  dispatch.py         调度台服务（含调姿状态机、中止回退）
+  station_store.py    现场站表结构（含调姿指令台账）
+  station.py          现场站服务（含 adj_move 本地持久幂等执行）
   demo.py             三场景演示
   cli.py / web.py / client.py / repump.py
 ```

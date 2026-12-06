@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS events (
   at REAL NOT NULL,
   reported INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS adj_commands (
+  op_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  cmd_seq INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  event_id INTEGER,
+  applied_at REAL NOT NULL
+);
 """
 
 

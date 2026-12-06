@@ -132,7 +132,8 @@ class StationService:
         h = require_int(body.get("h"), "h")
         ctx = Context(self.conn)
         with ctx.tx():
-            for table in ("permits", "messages", "events", "op_log", "receipts"):
+            for table in ("permits", "messages", "events", "op_log", "receipts",
+                          "adj_commands"):
                 self.conn.execute(f"DELETE FROM {table}")
             set_conf(self.conn, "support", support)
             set_conf(self.conn, "dispatch_url", dispatch_url)
@@ -148,6 +149,7 @@ class StationService:
             "height": self.height(),
             "dispatch_url": self.dispatch_url(),
             "permits": [permit_view(p) for p in permits],
+            "adjustments": self.list_adjustments(),
             "recent_events": self.list_events(limit=50),
             "unreported_events": self.unreported_events(),
         }
@@ -171,6 +173,21 @@ class StationService:
                 "op_id": r["op_id"], "send_seq": r["send_seq"], "kind": r["kind"],
                 "permit_no": r["permit_no"], "outcome": r["outcome"],
                 "event_id": r["event_id"], "applied_at": r["applied_at"],
+            }
+            for r in rows
+        ]
+
+    def list_adjustments(self):
+        """本机已受理的调姿动作（按作业内序号排列），供查询与重启后对账。"""
+        rows = self.conn.execute(
+            "SELECT * FROM adj_commands ORDER BY job_id, cmd_seq"
+        ).fetchall()
+        return [
+            {
+                "op_id": r["op_id"], "job_id": r["job_id"], "cmd_seq": r["cmd_seq"],
+                "outcome": r["outcome"], "event_id": r["event_id"],
+                "applied_at": r["applied_at"],
+                "payload": json.loads(r["payload"]),
             }
             for r in rows
         ]
@@ -288,6 +305,37 @@ class StationService:
         permit_no = body.get("permit_no")
         if permit_no is not None:
             permit_no = require_str(permit_no, "permit_no")
+        if kind == "adj_move":
+            # 调姿动作走独立台账：同一指令号重送必须回放原结果、绝不重复升降。
+            # 本地落库在事务内完成，HTTP 回报放到事务提交之后。
+            ctx = Context(self.conn)
+            with ctx.tx():
+                existing = self.conn.execute(
+                    "SELECT * FROM adj_commands WHERE op_id=?", (op_id,)
+                ).fetchone()
+                if existing is not None:
+                    stored = json.loads(existing["payload"])
+                    if stored != body:
+                        raise ApiError(409, "op_id_conflict",
+                                       "同一调姿指令号被用于不同内容，已拒绝",
+                                       details={"op_id": op_id})
+                    response = {"op_id": op_id, "kind": kind,
+                                "outcome": existing["outcome"],
+                                "event_id": existing["event_id"], "replayed": True}
+                else:
+                    outcome, event_id = self._apply_adj_move(body)
+                    self.conn.execute(
+                        "INSERT INTO adj_commands(op_id, job_id, cmd_seq, payload, outcome, event_id, applied_at)"
+                        " VALUES (?,?,?,?,?,?,?)",
+                        (op_id, require_str(body.get("job_id"), "job_id"),
+                         require_int(body.get("cmd_seq"), "cmd_seq"),
+                         json.dumps(body, ensure_ascii=False, sort_keys=True),
+                         outcome, event_id, now()),
+                    )
+                    response = {"op_id": op_id, "kind": kind, "outcome": outcome,
+                                "event_id": event_id, "replayed": False}
+            self._try_sync()
+            return 200, response
         ctx = Context(self.conn)
         with ctx.tx():
             existing = self.conn.execute("SELECT * FROM messages WHERE op_id=?", (op_id,)).fetchone()
@@ -316,6 +364,57 @@ class StationService:
                         "event_id": event_id, "replayed": False}
         self._try_sync()
         return 200, response
+
+    def _apply_adj_move(self, body):
+        """本地串行、持久地执行一次调姿动作；任何拒绝都不改变高度。"""
+        support = require_str(body.get("support"), "support")
+        if support != self.support():
+            return "wrong_station", None
+        job_id = require_str(body.get("job_id"), "job_id")
+        cmd_seq = require_int(body.get("cmd_seq"), "cmd_seq")
+        target = require_int(body.get("to_h"), "to_h")
+        expected = body.get("from_h")
+        max_step = require_int(body.get("max_step"), "max_step")
+        if max_step <= 0:
+            raise ApiError(400, "invalid_max_step", "单次最大变化量必须为正整数")
+        current = self.height()
+        # 同一作业里更晚的动作已经受理：迟到的旧动作不得再动支点
+        newer = self.conn.execute(
+            "SELECT 1 FROM adj_commands WHERE job_id=? AND cmd_seq > ?", (job_id, cmd_seq)
+        ).fetchone()
+        if newer is not None:
+            return "stale", None
+        eq_lo, eq_hi = body.get("machine_lo"), body.get("machine_hi")
+        if eq_lo is not None and eq_hi is not None:
+            if not (int(eq_lo) <= target <= int(eq_hi)):
+                event_id = self._new_event(
+                    "adj_reject", None, current, current,
+                    extra={"job_id": job_id, "cmd_seq": cmd_seq, "reason": "outside_machine_range",
+                           "target_h": target},
+                )
+                return "outside_machine_range", event_id
+        if expected is not None and int(expected) != current:
+            # 开工高度对不上：拒绝并保持原地，由调度台对账，不能凭指令硬扳
+            event_id = self._new_event(
+                "adj_reject", None, current, current,
+                extra={"job_id": job_id, "cmd_seq": cmd_seq, "reason": "height_mismatch",
+                       "expected_h": int(expected), "actual_h": current, "target_h": target},
+            )
+            return "height_mismatch", event_id
+        delta = target - current
+        if delta == 0 or abs(delta) > max_step:
+            event_id = self._new_event(
+                "adj_reject", None, current, current,
+                extra={"job_id": job_id, "cmd_seq": cmd_seq, "reason": "bad_step",
+                       "delta": delta, "max_step": max_step, "target_h": target},
+            )
+            return "bad_step", event_id
+        set_conf(self.conn, "height", target)
+        event_id = self._new_event(
+            "adj_move", None, current, target,
+            extra={"job_id": job_id, "cmd_seq": cmd_seq, "op_id": body.get("op_id")},
+        )
+        return "moved", event_id
 
     def _apply_issue(self, send_seq, body):
         permit_no = require_str(body.get("permit_no"), "permit_no")
@@ -409,7 +508,8 @@ class StationService:
             extra = json.loads(r["extra"]) if r["extra"] else {}
             event = {"event_id": r["id"], "action": r["action"], "permit_no": r["permit_no"],
                      "from_h": r["from_h"], "to_h": r["to_h"], "at": r["at"]}
-            for key in ("end_h", "keep_lo", "keep_hi", "reason"):
+            for key in ("end_h", "keep_lo", "keep_hi", "reason",
+                        "job_id", "cmd_seq", "expected_h", "actual_h"):
                 if key in extra:
                     event[key] = extra[key]
             events.append(event)

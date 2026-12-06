@@ -21,7 +21,7 @@ class EndpointSmokeTest(unittest.TestCase):
 
     def test_documented_endpoints_answer(self):
         for path in ("/", "/supports", "/supports/A", "/licenses", "/state",
-                     "/inbox", "/events"):
+                     "/inbox", "/events", "/adjustments"):
             self.assertTrue(self.cluster.dget(path).ok, path)
         r = self.cluster.dpost("/licenses", {"op_id": "L", "support": "A", "lo": 9, "hi": 11})
         p = r["license"]["permit_no"]

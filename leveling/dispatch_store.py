@@ -84,7 +84,49 @@ CREATE TABLE IF NOT EXISTS station_runtime (
   last_event INTEGER NOT NULL DEFAULT 0,
   reflected_at REAL
 );
+CREATE TABLE IF NOT EXISTS adjustment_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL UNIQUE,
+  op_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,            -- executing/aborting/rolling_back/failed/completed/aborted
+  supports TEXT NOT NULL,          -- JSON：参与支点顺序
+  targets TEXT NOT NULL,           -- JSON：{support: target_h}
+  max_steps TEXT NOT NULL,         -- JSON：{support: max_step}
+  start_heights TEXT NOT NULL,     -- JSON：{support: confirmed_h at start}
+  frozen TEXT NOT NULL,            -- JSON：开工快照（机械限位/约束/未参与占用/邻居）
+  plan TEXT,                       -- JSON：规划动作序列
+  abort_requested INTEGER NOT NULL DEFAULT 0,
+  abort_op_id TEXT,
+  fail_reason TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS adjustment_steps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL,
+  step_no INTEGER NOT NULL,        -- 作业内全局单调序号（前进与回退统一编号）
+  phase TEXT NOT NULL,             -- forward / rollback
+  support TEXT NOT NULL,
+  from_h INTEGER NOT NULL,
+  to_h INTEGER NOT NULL,
+  delta INTEGER NOT NULL,
+  max_step INTEGER NOT NULL,
+  msg_op_id TEXT,
+  send_seq INTEGER,
+  state TEXT NOT NULL DEFAULT 'planned',  -- planned/inflight/confirmed/rejected
+  event_id INTEGER,
+  note TEXT,
+  updated_at REAL NOT NULL,
+  UNIQUE (job_id, step_no)
+);
+CREATE INDEX IF NOT EXISTS adj_steps_job ON adjustment_steps(job_id, step_no);
 """
+
+
+ACTIVE_JOB_STATUSES = ("executing", "aborting", "rolling_back")
+# 失败的作业仍占着参与点（实际姿态待对账），要等值班员中止并回退后才释放
+OCCUPYING_JOB_STATUSES = ("executing", "aborting", "rolling_back", "failed")
+TERMINAL_JOB_STATUSES = ("failed", "completed", "aborted")
 
 
 def init_schema(conn):
@@ -249,3 +291,62 @@ def all_intervals(conn, override=None):
     if override:
         intervals[override[0]] = override[1]
     return intervals
+
+
+# ---------- 调姿作业 ----------
+
+def active_job(conn):
+    """当前仍在推进、未到终态的调姿单；没有则 None。"""
+    return conn.execute(
+        "SELECT * FROM adjustment_jobs WHERE status IN ('executing','aborting','rolling_back')"
+        " ORDER BY id LIMIT 1"
+    ).fetchone()
+
+
+def occupying_job(conn):
+    """仍占用支点、冻结普通许可的调姿单（含失败待中止）；没有则 None。"""
+    return conn.execute(
+        "SELECT * FROM adjustment_jobs WHERE status IN"
+        " ('executing','aborting','rolling_back','failed') ORDER BY id LIMIT 1"
+    ).fetchone()
+
+
+def job_by_id(conn, job_id):
+    return conn.execute(
+        "SELECT * FROM adjustment_jobs WHERE job_id=?", (job_id,)
+    ).fetchone()
+
+
+def job_by_op(conn, op_id):
+    return conn.execute(
+        "SELECT * FROM adjustment_jobs WHERE op_id=?", (op_id,)
+    ).fetchone()
+
+
+def job_steps(conn, job_id):
+    return conn.execute(
+        "SELECT * FROM adjustment_steps WHERE job_id=? ORDER BY step_no", (job_id,)
+    ).fetchall()
+
+
+def blocked_supports(conn, job=None):
+    """作业期间不能新签普通许可的支点：参与点 + 与参与点有直接差高限制的点。"""
+    job = job if job is not None else active_job(conn)
+    if job is None:
+        return set()
+    participants = set(json.loads(job["supports"]))
+    locked = set(participants)
+    for c in conn.execute("SELECT a, b FROM constraints"):
+        if c["a"] in participants:
+            locked.add(c["b"])
+        if c["b"] in participants:
+            locked.add(c["a"])
+    return locked
+
+
+def next_adj_seq(conn, job_id):
+    """作业内下一条动作消息的全局单调序号。"""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(step_no), 0) AS m FROM adjustment_steps WHERE job_id=?", (job_id,)
+    ).fetchone()
+    return row["m"] + 1
