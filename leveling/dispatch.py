@@ -29,6 +29,7 @@ from .handover import operator_op_from_wire, wire_op_id
 from .model import canonical_pair, intervals_summary, require_int, require_interval, require_str, worst_distance
 from .ops import OpLog, canonical_fingerprint
 from .planner import NoSafePath, combination_count, plan_actions
+from .power import PowerDrillController
 from .store import Context
 
 
@@ -72,6 +73,7 @@ class DispatchService:
         from .handover import HandoverController
         self.handovers = HandoverController(
             self, desk_id=desk_id, desk_name=desk_name)
+        self.power = PowerDrillController(self)
 
     # ---------- 路由 ----------
 
@@ -132,6 +134,8 @@ class DispatchService:
             return 200, self.full_state()
         if head == "ops" and len(parts) == 2 and method == "GET":
             return 200, self.op_status(parts[1])
+        if head in ("power-drill", "power"):
+            return self.power.route(method, parts, body)
         if head in ("desk", "handovers"):
             return self.handovers.route(method, parts, body)
         raise ApiError(404, "not_found", f"无此接口：{'/'.join(parts)}")
@@ -269,6 +273,7 @@ class DispatchService:
                 self._station_unreported(code) if runtime else None
             ),
             "last_error": runtime["last_error"] if runtime else None,
+            "power": self.power.station_brief(code),
             "recent_events": [self.event_view(e) for e in events],
         }
 
@@ -540,10 +545,12 @@ class DispatchService:
             return False
         self.conn.execute(
             "INSERT INTO station_logs(station, event_id, support, from_h, to_h, permit_no, kind,"
-            " control_epoch, at)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            " control_epoch, round_id, at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
             (station, ev["event_id"], station, ev.get("from_h"), ev.get("to_h"),
-             ev.get("permit_no"), ev.get("action", "move"), control_epoch, ev.get("at")),
+             ev.get("permit_no"), ev.get("action", "move"), control_epoch,
+             ev.get("round_id") if isinstance(ev.get("round_id"), str) else None,
+             ev.get("at")),
         )
         return True
 
@@ -558,6 +565,12 @@ class DispatchService:
             if not fresh:
                 return None
             return self._apply_adjustment_event(station, ev)
+        # 备用供电交还确认：把交还单收敛为 accepted，电量此刻才回到可分配余额
+        if action == "power_return_ack":
+            fresh = self._insert_log(station, ev, period_epoch)
+            if not fresh:
+                return None
+            return self.power.apply_return_ack(station, ev)
         permit_no = ev.get("permit_no")
         fresh = self._insert_log(station, ev, period_epoch)
         if not fresh:
@@ -601,6 +614,10 @@ class DispatchService:
         if action == "move" and not (bounds[0] <= to_h <= bounds[1]):
             return {"event_id": event_id, "action": action, "permit_no": lic["permit_no"],
                     "status": "outside_license", "license_bounds": list(bounds)}
+        # 演练轮次中的普通升降：按 |高度变化| 对本轮扣费；event_id 已在入档处去重，
+        # 重复回报/重发不会第二次扣费。迟到事件同样计费（真实升降已经发生）。
+        if action == "move":
+            self.power.charge_normal_event(station, ev)
         # 迟到的事件仍然入档，但确认高度只前进不后退，且只被较新的事件覆盖。
         if event_id > (lic["last_effect_event"] or 0):
             self.conn.execute(
@@ -863,6 +880,18 @@ class DispatchService:
                     return ("rejected", {"reason": exc.reason, "message": exc.message,
                                          "details": exc.details})
                 job_id = self._adj_job_id(op_id, period_epoch)
+                # 备用供电演练中：作业电量只可来自本轮尚可分配余额，不挪用各站
+                # 普通拨款；预留须覆盖走到终点与任意时刻中止后的逆序回退。
+                energy = self.power.reserve_job_for_adjustment(
+                    cradle_id, job_id, actions)
+                if energy is not None and not energy["ok"]:
+                    return ("rejected", {
+                        "error": "power_insufficient",
+                        "reason": "power_insufficient",
+                        "message": "本轮可分配电量不足以预留调姿作业的前进与中止回退用量，未开工",
+                        "details": {k: v for k, v in energy.items() if k != "accounting"},
+                        "accounting": energy["accounting"],
+                    })
                 ts = now()
                 self.conn.execute(
                     "INSERT INTO adjustment_jobs(job_id, op_id, status, supports, targets, max_steps,"
@@ -888,11 +917,19 @@ class DispatchService:
 
         status, entry = self.ops.record(op_id, "start_adjustment", body, do)
         if entry["status"] == "rejected":
-            # 规划失败：操作留痕，但不移动任何支点、不占用任何资源
+            # 规划失败或电量不足：操作留痕，但不移动任何支点、不占用任何资源
+            result = entry["result"] or {}
+            code = result.get("error") or "no_safe_path"
+            if code == "power_insufficient":
+                raise ApiError(409, "power_insufficient",
+                               result.get("message", "备用电量不足，调姿单未开工"),
+                               details=result.get("details"),
+                               extra={"reason": result.get("reason", "power_insufficient"),
+                                      "accounting": result.get("accounting")})
             raise ApiError(409, "no_safe_path",
-                           entry["result"].get("message", "没有安全路径"),
-                           details=entry["result"].get("details"),
-                           extra={"reason": entry["result"].get("reason")})
+                           result.get("message", "没有安全路径"),
+                           details=result.get("details"),
+                           extra={"reason": result.get("reason")})
         # 空计划在受理时即办结返回 200；需要现场动作的作业返回 202 异步推进
         http_status = 200 if entry["status"] == "done" else 202
         return http_status, entry
@@ -1051,6 +1088,9 @@ class DispatchService:
             "UPDATE adjustment_jobs SET status=?, updated_at=? WHERE job_id=?",
             (new_status, now(), job_id),
         )
+        # 作业到终局：释放预留中尚未实耗的电量，使其回到本轮可分配余额；
+        # 已确认动作的实耗已记入 power_energy_charges，仍归属本轮。
+        self.power.release_job_reserve(job)
         if job["op_id"]:
             self._finish_op(job["op_id"], "accepted" if new_status == "completed" else "aborted",
                             {"job_id": job_id, "final_heights": current})
@@ -1139,6 +1179,8 @@ class DispatchService:
                 " WHERE code=?",
                 (to_h, event_id, ev.get("at") or now(), now(), station),
             )
+            # 演练轮次的调姿动作：按 |delta| 从该作业预留中扣费，同一事件只扣一次
+            self.power.charge_adjustment_step(job, step, event_id)
             outcome = {"event_id": event_id, "action": action, "status": "confirmed",
                        "job_id": job_id, "cmd_seq": cmd_seq, "confirmed_h": to_h}
         elif action == "adj_reject":
@@ -1380,6 +1422,7 @@ class DispatchService:
                 "supports": supports, "constraints": self.constraints(),
                 "licenses": self.list_licenses(), "messages": self.list_messages(),
                 "events": self.list_events(),
+                "power_drill": self.power.current_summary(),
                 "active_adjustment": self._job_view(job) if job is not None else None,
                 "adjustments": self.list_adjustments(),
                 "handovers": [self.handovers.view(r) for r in self.handovers.list_rows()]}

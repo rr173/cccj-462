@@ -15,6 +15,7 @@ import urllib.request
 from .errors import ApiError
 from .model import require_int, require_interval, require_str
 from .ops import OpLog
+from .power_store import init_station_power_schema, station_round_balance
 from .station_store import get_conf, init_schema, set_conf
 from .store import Context
 
@@ -75,6 +76,7 @@ class StationService:
         self.public_url = public_url
         self._sync_lock = threading.RLock()
         init_schema(conn)
+        init_station_power_schema(conn)
         self.ops = OpLog(conn, "station")
 
     # ---------- 路由 ----------
@@ -92,6 +94,7 @@ class StationService:
             ("station", ("claim",)): {"POST": self.claim},
             ("station", ("move",)): {"POST": self.move},
             ("station", ("sync",)): {"POST": self.sync},
+            ("station", ("power",)): {"GET": self.power_state},
             ("station", ("config",)): {"POST": self.configure},
             ("messages", ()): {"POST": self.receive_message, "GET": self.messages_get},
             ("events", ()): {"GET": self.events_get},
@@ -173,9 +176,10 @@ class StationService:
         ctx = Context(self.conn)
         with ctx.tx():
             for table in ("permits", "messages", "events", "op_log", "receipts",
-                          "adj_commands"):
+                          "adj_commands", "power_rounds", "power_grants", "power_returns"):
                 self.conn.execute(f"DELETE FROM {table}")
-            for key in ("control_epoch", "controller_desk_id", "cradle_id"):
+            for key in ("control_epoch", "controller_desk_id", "cradle_id",
+                        "power_active_round"):
                 self.conn.execute("DELETE FROM config WHERE key=?", (key,))
             set_conf(self.conn, "support", support)
             set_conf(self.conn, "dispatch_url", dispatch_url)
@@ -191,11 +195,51 @@ class StationService:
             "height": self.height(),
             "dispatch_url": self.dispatch_url(),
             "control": self.control_info(),
+            "power": self.power_state_payload(),
             "permits": [permit_view(p) for p in permits],
             "adjustments": self.list_adjustments(),
             "recent_events": self.list_events(limit=50),
             "unreported_events": self.unreported_events(),
         }
+
+    # ---------- 备用供电电量（站端本地账） ----------
+
+    def active_power_round(self):
+        value = get_conf(self.conn, "power_active_round")
+        return value or None
+
+    def power_state(self, body=None):
+        return 200, self.power_state_payload()
+
+    def power_state_payload(self):
+        rounds = self.conn.execute(
+            "SELECT * FROM power_rounds ORDER BY created_at, round_id").fetchall()
+        accounts = []
+        for r in rounds:
+            balance = station_round_balance(self.conn, r["round_id"])
+            grants = [
+                {"wire_op_id": g["wire_op_id"], "round_id": g["round_id"],
+                 "amount": g["amount"], "created_at": g["created_at"]}
+                for g in self.conn.execute(
+                    "SELECT * FROM power_grants WHERE round_id=? ORDER BY created_at",
+                    (r["round_id"],)).fetchall()
+            ]
+            returns = [
+                {"wire_op_id": x["wire_op_id"], "round_id": x["round_id"],
+                 "requested_amount": x["requested_amount"],
+                 "returned_amount": x["returned_amount"], "event_id": x["event_id"],
+                 "created_at": x["created_at"]}
+                for x in self.conn.execute(
+                    "SELECT * FROM power_returns WHERE round_id=? ORDER BY created_at",
+                    (r["round_id"],)).fetchall()
+            ]
+            accounts.append({
+                "round_id": r["round_id"], "total": r["total"], "status": r["status"],
+                "granted": balance["granted"], "returned": balance["returned"],
+                "consumed": balance["consumed"], "balance": balance["balance"],
+                "moves": balance["moves"], "grants": grants, "returns": returns,
+            })
+        return {"active_round": self.active_power_round(), "rounds": accounts}
 
     def events_get(self, body=None):
         return 200, {"events": self.list_events(), "unreported": self.unreported_events()}
@@ -301,6 +345,10 @@ class StationService:
         payload = {"target_h": target}
         if body.get("permit_no") is not None:
             payload["permit_no"] = require_str(body["permit_no"], "permit_no")
+        round_id_arg = body.get("round_id")
+        if round_id_arg is not None:
+            round_id_arg = require_str(round_id_arg, "round_id")
+            payload["round_id"] = round_id_arg
 
         def do():
             ctx = Context(self.conn)
@@ -331,11 +379,32 @@ class StationService:
                                  "bounds": list(bounds), "target_h": target},
                     )
                 current = self.height()
+                # 备用供电演练：普通升降除行程许可外，还受本站已收到电量约束。
+                # 电量按 |目标-当前| 整数计费；原地（变化 0）不耗电，反向照常耗。
+                round_id = round_id_arg or self.active_power_round()
+                energy_info = None
+                energy_cost = abs(target - current)
+                if round_id:
+                    balance = station_round_balance(self.conn, round_id)
+                    if energy_cost > balance["balance"]:
+                        raise ApiError(
+                            409, "power_exhausted",
+                            f"本轮本站可用电量 {balance['balance']} 不足，"
+                            f"本次升降需要 {energy_cost}（高度变化绝对值），拒绝动作",
+                            details={"support": self.support(), "round_id": round_id,
+                                     "balance": balance["balance"], "energy_cost": energy_cost,
+                                     "from_h": current, "target_h": target})
+                    energy_info = {"round_id": round_id, "energy_cost": energy_cost,
+                                   "power_balance_after": balance["balance"] - energy_cost}
                 set_conf(self.conn, "height", target)
+                extra = {"round_id": round_id, "energy_cost": energy_cost} if round_id else None
                 event_id = self._new_event("move", p["permit_no"], current, target, op_id,
+                                           extra=extra,
                                            epoch=p["epoch"] if "epoch" in p.keys() else 0)
                 result = {"op_id": op_id, "permit_no": p["permit_no"], "status": "moved",
                           "height": target, "from_h": current, "to_h": target, "event_id": event_id}
+                if energy_info is not None:
+                    result["power"] = energy_info
             return "done", result
 
         status, entry = self.ops.record(op_id, "move", payload, do)
@@ -430,6 +499,14 @@ class StationService:
                 outcome, event_id = self._apply_issue(send_seq, body)
             elif kind in ("release", "end"):
                 outcome, event_id = self._apply_recall(op_id, kind, send_seq, permit_no, body)
+            elif kind == "power_round_begin":
+                outcome, event_id = self._apply_power_begin(body)
+            elif kind == "power_grant":
+                outcome, event_id = self._apply_power_grant(op_id, body)
+            elif kind == "power_return":
+                outcome, event_id = self._apply_power_return(op_id, body)
+            elif kind == "power_round_end":
+                outcome, event_id = self._apply_power_round_end(body)
             else:
                 raise ApiError(400, "unknown_kind", f"未知消息类型 {kind}")
             self.conn.execute(
@@ -598,6 +675,89 @@ class StationService:
         )
         return "stopped", event_id
 
+    # ---------- 备用供电演练消息 ----------
+
+    def _upsert_power_round(self, round_id, total=None, status="active"):
+        ts = now()
+        self.conn.execute(
+            "INSERT INTO power_rounds(round_id, total, status, created_at, updated_at)"
+            " VALUES (?,?,?,?,?)"
+            " ON CONFLICT(round_id) DO UPDATE SET status=excluded.status,"
+            " total=COALESCE(excluded.total, power_rounds.total), updated_at=excluded.updated_at",
+            (round_id, total, status, ts, ts),
+        )
+
+    def _apply_power_begin(self, body):
+        round_id = require_str(body.get("round_id"), "round_id")
+        total = body.get("total")
+        if total is not None:
+            total = require_int(total, "total")
+            if total <= 0:
+                raise ApiError(400, "invalid_total", "演练总电量必须是正整数")
+        self._upsert_power_round(round_id, total=total, status="active")
+        set_conf(self.conn, "power_active_round", round_id)
+        return "begun", None
+
+    def _apply_power_grant(self, wire_op_id, body):
+        round_id = require_str(body.get("round_id"), "round_id")
+        amount = require_int(body.get("amount"), "amount")
+        if amount <= 0:
+            raise ApiError(400, "invalid_amount", "拨款电量必须是正整数")
+        self._upsert_power_round(round_id, total=body.get("total"), status="active")
+        # 同一站端消息号重送在 receive_message 上层已回放；这里再用主键兜底。
+        self.conn.execute(
+            "INSERT OR IGNORE INTO power_grants(wire_op_id, round_id, amount, created_at)"
+            " VALUES (?,?,?,?)",
+            (wire_op_id, round_id, amount, now()),
+        )
+        set_conf(self.conn, "power_active_round", round_id)
+        return "granted", None
+
+    def _apply_power_return(self, wire_op_id, body):
+        """受理交还：以受理瞬间本地实际未用电量为准，随后该份额不能再花。"""
+        round_id = require_str(body.get("round_id"), "round_id")
+        requested = body.get("amount")
+        if requested is not None:
+            requested = require_int(requested, "amount")
+            if requested <= 0:
+                raise ApiError(400, "invalid_amount", "交还电量必须是正整数或省略")
+        self._upsert_power_round(round_id, status="active")
+        balance = station_round_balance(self.conn, round_id)
+        unused = balance["balance"]
+        wanted = requested if requested is not None else unused
+        returned = min(wanted, unused) if wanted > 0 else 0
+        epoch = self._message_epoch(body) or 0
+        self.conn.execute(
+            "INSERT INTO power_returns(wire_op_id, round_id, requested_amount,"
+            " returned_amount, event_id, created_at) VALUES (?,?,?,?,NULL,?)",
+            (wire_op_id, round_id, requested, returned, now()),
+        )
+        event_id = self._new_event(
+            "power_return_ack", None, self.height(), self.height(),
+            op_id=wire_op_id,
+            extra={"round_id": round_id,
+                   "return_op_id": body.get("return_op_id"),
+                   "wire_op_id": wire_op_id,
+                   "requested_amount": requested,
+                   "returned_amount": returned,
+                   "unused_before": unused},
+            epoch=epoch,
+        )
+        self.conn.execute(
+            "UPDATE power_returns SET event_id=? WHERE wire_op_id=?",
+            (event_id, wire_op_id),
+        )
+        # 交还是否把本轮额度清零都不改变“当前演练轮”的指向；剩余额度仍可继续微调。
+        set_conf(self.conn, "power_active_round", round_id)
+        return "returned", event_id
+
+    def _apply_power_round_end(self, body):
+        round_id = require_str(body.get("round_id"), "round_id")
+        self._upsert_power_round(round_id, status="ended")
+        if self.active_power_round() == round_id:
+            set_conf(self.conn, "power_active_round", "")
+        return "ended", None
+
     # ---------- 回报调度台 ----------
 
     def _try_sync(self):
@@ -619,7 +779,9 @@ class StationService:
                      "from_h": r["from_h"], "to_h": r["to_h"], "at": r["at"],
                      "epoch": r["epoch"] if "epoch" in r.keys() else 0}
             for key in ("end_h", "keep_lo", "keep_hi", "reason",
-                        "job_id", "cmd_seq", "expected_h", "actual_h"):
+                        "job_id", "cmd_seq", "expected_h", "actual_h",
+                        "round_id", "returned_amount", "requested_amount",
+                        "return_op_id", "wire_op_id", "energy_cost"):
                 if key in extra:
                     event[key] = extra[key]
             events.append(event)

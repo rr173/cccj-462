@@ -14,9 +14,10 @@ HTTP 交换消息。
 
 ```bash
 python3 --version          # 需要 3.10+（仅用标准库）
-python3 -m unittest discover -s tests   # 80 个测试，约 4.5 分钟
+python3 -m unittest discover -s tests   # 91 个测试，约 7 分钟
 python3 -m leveling.demo                # 一键演示三个场景，约 2 秒
 python3 -m leveling.handover_demo       # 双调度台交接全流程演示，约 5 秒
+python3 -m leveling.power_demo          # 备用供电演练：交还确认丢失/调姿回退，约 5 秒
 ```
 
 单进程手动起一套（调度台 18080，A 站 18081）：
@@ -114,6 +115,13 @@ max(|la-hb|, |lb-ha|)
 | GET | `/adjustments` `/adjustments/{job_id}` | 调姿单列表 / 单张进度（计划、在途、已确认、回退） |
 | POST | `/adjustments/{job_id}/abort` | `{op_id}` 值班员中止，结清在途动作后安全回退到开工姿态 |
 | POST | `/adjustments/{job_id}/retry` | 等待/重试投递并接续推进；不猜结果、幂等 |
+| POST | `/power-drill/start` | `{op_id, total, cradle_id?}` 普通许可与调姿单全部结清后开一轮备用供电演练，登记总电量 |
+| GET | `/power-drill` | 当前进行中轮次的四桶电量核算、分站占用、待结算拨款/交还/作业 |
+| GET | `/power-drill/rounds` `/power-drill/rounds/{round_id}` | 全部轮次 / 单轮完整台账 |
+| POST | `/power-drill/grants` | `{op_id, station, amount, round_id?}` 给某站拨出或追加电量；拨出即占，余额不足 `409 power_insufficient` |
+| POST | `/power-drill/returns` | `{op_id, station, amount?, round_id?}` 要求站交还尚未用完的电量（省略 amount=全部）；`202 pending`，交还确认入库才释放 |
+| POST | `/power-drill/end` | `{op_id, round_id?}` 许可/调姿/站端电量/交还确认全部结清后结束本轮，恢复原接口用法 |
+| POST | `/power-drill/retry` | `{round_id?}` 重投未送达的演练消息、逐站 `/station/sync` 催补报、推进在途作业；幂等 |
 | GET | `/desk` | 本台身份（`desk_id/name/url`）与各托台当前代次/控制归属 |
 | POST | `/handovers` | `{op_id, receiver_url, receiver_id?, receiver_name?, cradle_id?}` 发起整台托台交接（202） |
 | GET | `/handovers` `/handovers/{id}` | 交接单列表 / 单张进度（状态、双方、清单、站端切换结果） |
@@ -132,7 +140,8 @@ max(|la-hb|, |lb-ha|)
 | POST | `/station/move` | `{op_id, target_h, permit_no?}` 本地升降；越界 `409 outside_license` |
 | POST | `/station/sync` | 主动补推未回报事件 |
 | POST | `/station/config` | `{dispatch_url?, public_url?, control_epoch?, controller_desk_id?, cradle_id?}` 运行中换地址；交接 cutover 用后三个字段切换控制代次 |
-| POST | `/messages` | 接收调度台消息（签发/缩短/结束），按消息号幂等 |
+| GET | `/station/power` | 本站各演练轮的已拨/已确认交还/已实耗/当前可用余额、每笔拨款与交还台账 |
+| POST | `/messages` | 接收调度台消息（签发/缩短/结束/调姿/演练 `power_round_begin|power_grant|power_return|power_round_end`），按消息号幂等 |
 | GET | `/messages` `/events` | 本地入站记录 / 本地动作台账 |
 | GET | `/ops/{op_id}` | 按操作号查回本地结果 |
 
@@ -161,6 +170,11 @@ max(|la-hb|, |lb-ha|)
 | `unknown_handover` / `manifest_hash_mismatch` / `handover_conflict` | 交接单不存在 / 清单哈希不符 / 同一交接号内容冲突 |
 | `stale_epoch`（站端） | 迟到消息属于更早控制代次，站端不执行、不改状态 |
 | `attributed_past_period`（调度台回报回执） | 旧控制期间回报已入档归属，未改动当前高度/许可/作业 |
+| `drill_not_settled` | 开轮或结束演练前置不满足：仍有未结束许可、未终态作业、待确认交还或站端未结清电量（`details.problems` 附清单） |
+| `power_drill_active` | 该托台已有进行中的演练；演练期间发起/接收交接被拒，须先结清并结束演练 |
+| `no_active_drill` / `power_round_ended` | 当前没有进行中的演练轮 / 指定轮次已结束，不能拨款或交还 |
+| `power_insufficient`（调度台） | 本轮可立即分配余额不足（拨款额或调姿预留额）；拨款不落、调姿不开工，`details` 附 `allocatable/required/accounting` |
+| `power_exhausted`（站端） | 本站该轮剩余电量不足以支付本次升降的 `|目标-当前|`；拒绝动作、高度不变（原地变化 0 不耗电） |
 
 ## 调姿作业（整体改高度）
 
@@ -231,6 +245,155 @@ curl -s localhost:18080/adjustments/A-xxxx/abort -X POST \
 并解除占用。回退期间同样一次只有一个动作在途。站端拒绝会让作业进入 `failed`
 并保持冻结，值班员中止后按同一回退流程收场。作业结束后普通许可按**最后确认的
 作业高度**办理。
+
+## 备用供电演练（库房停电演练）
+
+库房停电演练时，同一台托台的各支点共用一组备用电池；现场站与调度台之间的网络
+也可能中断。系统在原有许可/调姿/交接体系上增加**按轮次（round）隔离的电量账**：
+仍然只模拟升降与耗电，不接设备。演练是调度台库内的一等业务对象，与既有状态机
+共用同一套 SQLite 事务、消息队列、`event_id` 去重与操作号幂等机制。
+
+### 生命周期与前置
+
+1. **开轮** `POST /power-drill/start {op_id, total}`：仅当当前控制台掌握该托台、
+   没有未终局交接，且**所有普通许可都已结清**（无 `issued/active/closing/shortened`
+   许可）、**所有调姿单都已终态**（无 `executing/aborting/rolling_back/failed`）时
+   才能开启；否则 `409 drill_not_settled` 并列出未结清单。`total` 为正整数总电量，
+   轮次号 `PD-<digest>` 由台号/托台/操作号确定，同一 `op_id` 重放返回同一轮。
+   开轮时向各站入队一条 `power_round_begin`（含 `round_id/total`），站端据此建立
+   本轮本地账并把该轮置为当前演练轮；消息丢失可由 `/messages` 或
+   `/power-drill/retry` 重投。
+2. **拨款/追加** `POST /power-drill/grants {op_id, station, amount}`：从调度台
+   **可立即分配余额**拨给指定站，可对同一站多次追加。拨款在调度台事务内落账，
+   **拨出即计入该站占用**（即使拨款消息还没送到站、站已断线）；余额不足返回
+   `409 power_insufficient`，拨款操作不生效。拨款消息 `power_grant` 经既有队列
+   投递，站端按消息号幂等入账并增加本地额度。
+3. **交还** `POST /power-drill/returns {op_id, station, amount?}`：调度台要求站端
+   交还尚未用完的电量（`amount` 省略或为 0 表示全部；给定时是期望上限）。
+   站端在本地事务内按**受理瞬间实际未用电量**
+   `已拨 − 已确认交还 − 本轮升降实耗` 确定 `returned = min(请求量, 实际未用)`，
+   写入交还台账、扣减本地余额，并产生 `power_return_ack` 事件经 `/reports` 回报。
+   调度台只有在该确认事件**持久入库**后才把交还单从 `pending` 置为 `accepted`、
+   把相应电量放回可分配余额。**交还请求未送达、确认丢失、站断线、或站端“升回原
+   高度”都不会提前恢复可分配电量**——升回原高度的反向动作照样按变化量耗电，
+   不存在返还。
+4. **结束** `POST /power-drill/end {op_id}`：要求普通许可全部 closed、调姿全部
+   终态、没有 `pending` 交还、且分站占用合计为 0（即每站拨款都已转化为“已确认
+   实耗”或“已确认交还”，含未回报实耗被交还量覆盖后仍需补报入账的情形）。
+   满足后本轮 `ended`，向各站广播 `power_round_end` 清除站端演练上下文，
+   原接口用法（升降只受行程许可约束）恢复；此后才能办理整台托台交接。
+   演练期间 `POST /handovers`、接收台 `accept/commit` 都会被
+   `409 power_drill_active` 拒绝；演练中 `GET /state`、`/licenses`、
+   `/adjustments` 等原有查询照常可用。
+
+### 电量计费与四桶核算
+
+- 每次**实际升降**的整数耗电 = `|to_h − from_h|`：原地（变化 0）不耗电，
+  反向升降照常耗电。普通升降在**站端受理时**同时校验原行程许可区间与本站该轮
+  剩余额度，越界或许可非法仍返回原有错误码，电量不足返回
+  `409 power_exhausted`（高度不变）。
+- 调度台对每条首次入档的升降事件（普通 `move` 与调姿 `adj_move`）写一条
+  `power_energy_charges`，唯一键 `(station, event_id)` 与 `station_logs` 去重
+  同源；同一操作号重放、报告重发、进程重启都不会二次扣费。
+- `GET /power-drill` 的 `accounting` 严格满足守恒：
+
+```
+total = allocatable(可立即分配)
+      + confirmed_consumed(已确认实耗：普通 + 调姿)
+      + occupied_at_stations(仍在站端占用：拨款 − 已确认交还 − 已确认普通实耗)
+      + occupied_by_jobs(作业预留仍占用：预留 − 作业已确认实耗，未释放部分)
+```
+
+  视图还给出 `stations[]`（每站 granted/returned/consumed/held 与拨款、交还
+  明细）、`jobs[]`（预留/实耗/剩余占用/是否释放）以及 `pending`：
+  `grants`（消息尚未送达的拨款）、`returns`（等待生效确认的交还）、
+  `jobs`（未终态作业）。`GET /supports/{code}` 的 `power` 字段与
+  `GET /station/power` 分别给出调度台侧与站端侧的分站账。
+
+### 调姿单的电量预留（安全规则不变）
+
+调姿仍走原有 BFS 最少动作、区间安全、串行在途、中止逆序回退全套规则；演练轮
+进行中，开工额外过一道电量闸门：
+
+- 设所选正向方案各动作绝对变化量之和为 `F`（走到终点的用量）。
+- 开工预留 `required = 2F`：`F` 覆盖走到终点；另一个 `F` 覆盖“任意时刻中止、
+  结清可能已执行的在途动作后，把已确认前进动作逆序回放”的最坏回退耗量
+  （已执行前缀 `P ≤ F`，前进+回退分支峰值 `2P ≤ 2F`）。
+- 预留只从调度台 `allocatable` 中扣，**不挪用各站普通拨款额度**；
+  `required > allocatable` 时返回 `409 power_insufficient`，**不开工、不落作业**
+  （同操作号重放同一结论）。
+- 开工后作业预留是受保护占用：新的普通拨款只能使用预留之外的余额。作业动作的
+  实耗在确认事件入账时从该预留中扣记本轮；作业成功完工或中止并确认回到开工
+  姿态后，预留中未实耗的部分立即释放回 `allocatable`，**实耗仍记在本轮**。
+- 未开演练轮时调姿行为与旧版本完全一致（不做任何电量约束），既有测试不受影响。
+
+### 可靠性：重启、乱序、确认丢失
+
+- 调度台与站端各自的电量表都在自己的 SQLite 库；轮次、拨款、交还、扣费、
+  作业预留全部持久化。双方进程重启后凭库内台账与既有消息/指令队列继续，
+  `POST /power-drill/retry`、`POST /messages`、站端 `/station/sync`、
+  `POST /adjustments/{id}/retry` 都是幂等收敛手段，不靠超时猜结果。
+- 所有演练操作走 `op_log` 操作号簿（同一 `op_id` + 同内容回放原结果，
+  内容冲突 `409 op_id_conflict`）；站端消息身份带代次与类型前缀，
+  拨款/交还消息按消息号幂等；扣费按 `(station, event_id)` 唯一。
+- 每条扣费/返还都带 `round_id`：即使旧轮迟到事件与新一轮并存，也只计入它
+  所属轮次，**不会把前一轮扣费记入新一轮**。
+
+### HTTP 走查
+
+```bash
+# 1) 前置：普通许可与调姿已结清（全新登记的托台天然满足）
+curl -s localhost:18080/power-drill/start -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"drill-1", "total":10}'
+RID=$(curl -s localhost:18080/power-drill | python3 -c 'import sys,json;print(json.load(sys.stdin)["drill"]["round_id"])')
+
+# 2) 给 A 拨 10（A 已有有效行程许可并领取）
+curl -s localhost:18080/power-drill/grants -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"grant-A", "station":"A", "amount":10}'
+# 断线的 A 站凭本地额度继续微调（站端直接受理，离线可反复调）
+curl -s localhost:18081/station/move -X POST -H 'Content-Type: application/json' \
+     -d '{"op_id":"offline-1","target_h":12,"permit_no":"P-A-..."}'
+
+# 3) 要求 A 交还全部未用；确认回来前该 8（示例）仍占在 A
+curl -s localhost:18080/power-drill/returns -X POST -H 'Content-Type: application/json' \
+     -d '{"op_id":"return-A","station":"A"}'
+curl -s localhost:18080/power-drill            # 看 accounting/pending.returns
+# 确认丢失时，给 B 拨同一笔会被拒：
+curl -s localhost:18080/power-drill/grants -X POST -H 'Content-Type: application/json' \
+     -d '{"op_id":"grant-B-blocked","station":"B","amount":8}'   # 409 power_insufficient
+# 恢复链路后催补报/重发，交还确认入库，8 才回到 allocatable：
+curl -s localhost:18080/power-drill/retry -X POST -H 'Content-Type: application/json' -d '{}'
+curl -s localhost:18081/station/sync -X POST -H 'Content-Type: application/json' -d '{}'
+curl -s localhost:18080/power-drill/grants -X POST -H 'Content-Type: application/json' \
+     -d '{"op_id":"grant-B","station":"B","amount":8}'
+
+# 4) 演练中开调姿：电量闸门自动预留 2F（见上）
+curl -s localhost:18080/adjustments -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"adj-drill", "max_step":1,
+  "points":[{"support":"A","target_h":14}]}'
+# 中止后系统结清在途动作并逆序回退；作业终态后余量自动回到本轮可分配余额
+
+# 5) 结清所有普通许可（end 确认）与作业后结束演练，再办交接
+curl -s localhost:18080/power-drill/end -X POST -H 'Content-Type: application/json' \
+     -d '{"op_id":"end-drill-1"}'
+```
+
+### 两个必演场景（自动化测试与一键演示）
+
+- **交还确认丢失，其他站不能花同一笔电**：
+  `tests/test_power_drill.py::test_lost_return_ack_keeps_energy_locked_until_confirmation`
+  用 `FaultRelay` 丢弃携带 `power_return_ack` 的 `/reports` 请求：A 已本地交还 8、
+  余额为 0，但调度台 `allocatable=0`、交还单 `pending`，给 B 拨 8 得到
+  `409 power_insufficient`；解除丢弃并 `/station/sync` 后确认入库，`allocatable=8`，
+  B 随即拿到并花掉这 8。`python3 -m leveling.power_demo` 场景一现场打印全过程。
+- **调姿动作已执行但回报未到，仍用预留电量完成中止回退**：
+  `tests/test_power_drill.py::test_adjustment_abort_with_lost_report_uses_reserved_energy`
+  （演示场景二）：总电量 6、方案 F=2 预留 4；第一条动作在 A 站持久执行
+  12→13 后确认丢失，调度台视角预留完整、未扣费；中止并恢复链路后，逆序回退
+  13→12 的耗电从预留中支付，作业 `aborted` 且 `back_at_start`，本轮实耗 2、
+  可分配回到 4；更大的方案因预留 16 > 余额 4 被拒不开工。
+- 真进程重启收敛见 `tests/test_power_cross_process.py`：CLI 起调度台+站，
+  两边各重启一次后，轮次/拨款/交还台账不丢、重放不重复返还、已交还份额不可再花。
 
 ## 整台托台控制权交接（双调度台）
 
@@ -387,6 +550,10 @@ curl -s localhost:18080/handovers/HO-zzz/cancel -X POST -H 'Content-Type: applic
 3. **确认后释放**：A 恢复并回报结束，调度台收到持久确认后把 A 按 12 处理、
    释放全部行程；B 原先被拒的申请换成 [6,10] 即可获准，无需暂停其他站。
 
+备用供电演练（停电/断网 + 有限电池电量）另有一键演示
+`python3 -m leveling.power_demo`，完整规则见下文
+「备用供电演练（库房停电演练）」。
+
 ## 测试
 
 ```
@@ -403,7 +570,12 @@ tests/test_adjustment.py     调姿端到端：串行执行、冻结、失联中
 tests/test_handover.py       双调度台交接：前置结清、暂停闸门、cutover、确认丢失、
                              取消竞争、交回、代次隔离、重启收敛、相同操作号
 tests/test_handover_cross_process.py  真 CLI 进程：旧台关机后新台指挥站端、交回与迟到消息
+tests/test_power_drill.py    备用供电演练：开轮结清前置、四桶守恒、站端额度闸门、
+                             交还确认丢失锁电、调姿 2F 预留与丢报中止回退、
+                             多站独立、交接闸门、调度台重启幂等
+tests/test_power_cross_process.py  真 CLI 进程：演练台账在调度台/站端双双重启后收敛
 tests/handover_harness.py    交接测试夹具（双台各自 SQLite + 故障中继 FaultRelay）
+tests/harness.py             单调度台+多站进程内 HTTP 夹具（独立 SQLite 文件）
 ```
 
 ## 文件结构
@@ -420,6 +592,10 @@ leveling/
   station.py          现场站服务（含 adj_move 本地持久幂等执行、epoch 代次闸门）
   handover_store.py   交接表结构/迁移：desk_meta、cradles、handovers、handover_msgs
   handover.py         交接控制器：双方协议状态机、清单装台、站端切换、控制闸门与代次隔离
+  power_store.py      备用供电演练表结构（双方库）与四桶守恒/站端余额纯计算
+  power.py            演练控制器：开轮/拨款/交还/结束/重试路由、核算视图、
+                      事件扣费与调姿预留/释放钩子、交接演练闸门
+  power_demo.py       备用供电演练一键演示（丢交还确认 + 丢调姿回报回退，含故障中继）
   handover_demo.py    双调度台交接一键演示（含丢确认/取消竞争/交回迟到消息）
   demo.py             三场景演示
   cli.py / web.py / client.py / repump.py

@@ -511,6 +511,15 @@ class HandoverController:
                         details={"cradle_id": cid,
                                 "open_licenses": [dict(r) for r in open_lic],
                                 "open_adjustments": [dict(r) for r in open_jobs]})
+                drill = self.service.power.active_round(cid) if hasattr(
+                    self.service, "power") else None
+                if drill is not None:
+                    raise ApiError(
+                        409, "power_drill_active",
+                        "备用供电演练正在进行；普通许可、调姿与站端电量全部结清并"
+                        "结束演练后才能办理交接",
+                        details={"cradle_id": cid, "round_id": drill["round_id"],
+                                 "total": drill["total"], "status": drill["status"]})
                 epoch = cradle["epoch"] + 1
                 hid = "HO-" + _digest(f"{self.desk_id}|{cid}|{op_id}")
                 if handover_by_id(self.conn, hid) is not None:
@@ -803,6 +812,12 @@ class HandoverController:
         ho = self.get_row(hid)
         if ho["role"] != "receiver":
             raise ApiError(409, "wrong_role", "只有接收台可以确认接收")
+        drill = self.service.power.active_round(ho["cradle_id"])
+        if drill is not None:
+            raise ApiError(
+                409, "power_drill_active",
+                "接收台正在进行备用供电演练，演练结清结束前不能确认交接",
+                details={"handover_id": hid, "round_id": drill["round_id"]})
         notified = None
         if ho["state"] == "offered":
             with Context(self.conn).tx():
@@ -899,6 +914,13 @@ class HandoverController:
                                "接收台值班员尚未确认接收，不能提交",
                                details={"handover_id": hid, "state": ho["state"]})
             else:
+                cid = manifest.get("cradle_id") or DEFAULT_CRADLE
+                drill = self.service.power.active_round(cid)
+                if drill is not None:
+                    raise ApiError(
+                        409, "power_drill_active",
+                        "接收台正在进行备用供电演练，演练结束前不能提交交接 cutover",
+                        details={"handover_id": hid, "round_id": drill["round_id"]})
                 self._install_manifest(manifest, hid, epoch)
                 self.conn.execute(
                     "UPDATE handovers SET state='committed', last_error=NULL, updated_at=? "
