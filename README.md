@@ -6,13 +6,17 @@ HTTP 交换消息。
 
 - 调度台：登记支点与高度差约束，签发/收回许可，投递消息，汇总各站回报。
 - 现场站：只凭本地记录判断升降是否合法，离线也能反复微调，恢复后补报。
+- 控制权交接：两台调度台各用各的库，按带代次（epoch）的幂等协议交接整台托台；
+  接收台确认、前置结清、交接期冻结、取消/提交唯一终局、重启重试收敛，
+  旧控制期间的迟到消息按代次隔离。详见下文「整台托台控制权交接」。
 
 ## 快速开始
 
 ```bash
 python3 --version          # 需要 3.10+（仅用标准库）
-python3 -m unittest discover -s tests   # 50 个测试，约 90 秒
+python3 -m unittest discover -s tests   # 80 个测试，约 4.5 分钟
 python3 -m leveling.demo                # 一键演示三个场景，约 2 秒
+python3 -m leveling.handover_demo       # 双调度台交接全流程演示，约 5 秒
 ```
 
 单进程手动起一套（调度台 18080，A 站 18081）：
@@ -110,6 +114,14 @@ max(|la-hb|, |lb-ha|)
 | GET | `/adjustments` `/adjustments/{job_id}` | 调姿单列表 / 单张进度（计划、在途、已确认、回退） |
 | POST | `/adjustments/{job_id}/abort` | `{op_id}` 值班员中止，结清在途动作后安全回退到开工姿态 |
 | POST | `/adjustments/{job_id}/retry` | 等待/重试投递并接续推进；不猜结果、幂等 |
+| GET | `/desk` | 本台身份（`desk_id/name/url`）与各托台当前代次/控制归属 |
+| POST | `/handovers` | `{op_id, receiver_url, receiver_id?, receiver_name?, cradle_id?}` 发起整台托台交接（202） |
+| GET | `/handovers` `/handovers/{id}` | 交接单列表 / 单张进度（状态、双方、清单、站端切换结果） |
+| POST | `/handovers/{id}/accept` | 接收台值班员确认接收（接收台须确认） |
+| POST | `/handovers/{id}/commit` | 交出台提交 cutover；确认丢失时返回 202 `unknown`，可 retry 收敛 |
+| POST | `/handovers/{id}/cancel` | `{op_id, reason?}` 值班员取消未办结交接；与提交竞争只产生一个终局 |
+| POST | `/handovers/{id}/retry` | 重启/丢消息后按本地状态重投当前协议消息并向对端对账，幂等 |
+| POST | `/handovers/peer/offer\|accepted\|commit\|cancel`、GET `/handovers/peer/status/{id}` | 两台调度台之间的交接协议端点（幂等，可乱序/延迟/重复） |
 
 ### 现场站
 
@@ -119,7 +131,7 @@ max(|la-hb|, |lb-ha|)
 | POST | `/station/claim` | `{op_id, permit_no}` 领取许可 |
 | POST | `/station/move` | `{op_id, target_h, permit_no?}` 本地升降；越界 `409 outside_license` |
 | POST | `/station/sync` | 主动补推未回报事件 |
-| POST | `/station/config` | `{dispatch_url?, public_url?}` 运行中换地址 |
+| POST | `/station/config` | `{dispatch_url?, public_url?, control_epoch?, controller_desk_id?, cradle_id?}` 运行中换地址；交接 cutover 用后三个字段切换控制代次 |
 | POST | `/messages` | 接收调度台消息（签发/缩短/结束），按消息号幂等 |
 | GET | `/messages` `/events` | 本地入站记录 / 本地动作台账 |
 | GET | `/ops/{op_id}` | 按操作号查回本地结果 |
@@ -141,6 +153,14 @@ max(|la-hb|, |lb-ha|)
 | `adjustment_frozen` | 作业期间该支点或差高限制被冻结，不能新签许可/改约束 |
 | `state_space_too_large` | 参与点整数高度组合数超过十万 |
 | `unknown_adjustment` | 调姿单不存在 |
+| `handover_not_settled` | 交接前置不满足：仍有未结束许可或未完成/未复位的调姿单（附清单） |
+| `handover_in_progress` | 该托台已有未终局交接，期间暂停新签发/调姿/配置变更 |
+| `control_not_held` | 本台不是该托台当前控制台（成功交接后旧台的一切变更被拒） |
+| `receiver_not_accepted` | 接收台尚未确认接收，不能提交交接 |
+| `handover_terminal` / `handover_cancel_pending` | 交接已终局（须另办一次才能交回）/ 取消仲裁在途 |
+| `unknown_handover` / `manifest_hash_mismatch` / `handover_conflict` | 交接单不存在 / 清单哈希不符 / 同一交接号内容冲突 |
+| `stale_epoch`（站端） | 迟到消息属于更早控制代次，站端不执行、不改状态 |
+| `attributed_past_period`（调度台回报回执） | 旧控制期间回报已入档归属，未改动当前高度/许可/作业 |
 
 ## 调姿作业（整体改高度）
 
@@ -212,6 +232,151 @@ curl -s localhost:18080/adjustments/A-xxxx/abort -X POST \
 并保持冻结，值班员中止后按同一回退流程收场。作业结束后普通许可按**最后确认的
 作业高度**办理。
 
+## 整台托台控制权交接（双调度台）
+
+库房找平后的托台要交给装车区调度台继续操作。系统支持把**整台托台**（一组支点 +
+差高约束 + 各现场站地址）在两台各自持有独立 SQLite 库的调度台之间交接；
+**现场站沿用原进程和原数据库，不重新登记、不 reinit、不重置**。全程只模拟操作。
+
+### 拓扑与代次（epoch）
+
+- 每个调度台库里有 `cradles`（托台）与 `handovers`（交接单）表；托台有单调的
+  `epoch`（控制代次）和 `i_control`（本台是否当前控制者）。初始控制台为 epoch 1；
+  每成功交接一次 epoch +1（首次 A→B 确立 epoch 2，交回 A 确立 epoch 3，依此类推）。
+- 交接清单 `manifest` 是新台的唯一配置来源：每个支点的**交接时确认高度、机械限位
+  `[machine_lo, machine_hi]`、站址**，以及全部**差高约束 `(a,b,max_diff)`**，
+  另带每站在旧台台账中的事件游标与清单哈希。新台据此继续签发普通许可、运行调姿。
+- epoch 随每条调度台→站消息（`issue/release/end/adj_move` 的 `epoch/cradle_id/
+  controller_desk_id`）和每个站端事件/回报流动。站端配置里保存 `control_epoch`；
+  调度台回报入口按代次判定：
+  - 当前控制者收到**本代次**事件 → 走原有许可/调姿状态机；
+  - 更早代次的迟到回报 → 仍写入 `station_logs`（带 `control_epoch`，可在
+    `GET /events`、`GET /state` 中按代次查询），回执
+    `attributed_past_period`，**不改高度、不复活许可、不动作业**；
+  - 站端收到 `epoch < control_epoch` 的迟到指令 → 直接 `stale_epoch`，不执行；
+    同号许可在新代次被重新授权时按代次重建副本（旧台账保留在站端 events/messages
+    与旧台库中）。
+- 各台操作号（`op_id`）只在各自 `op_log` 内唯一，**两台可以用相同操作号**；
+  站端线消息身份带代次前缀（`e<epoch>:<kind>:<op_id>`，调姿单号也带代次），
+  因此不会在共享站台账里撞键；旧台已办操作永远能在**原台** `GET /ops/{op_id}` 查回。
+
+### 交接状态机与“唯一终局”
+
+交接单在交侧状态：`requested → accepted → committing → committed | canceled`
+（取消时经过 `canceling`；提交确认未知时停在 `committing`）；在接收侧：
+`offered → accepted → committed | canceled`。
+
+1. **发起**：交出台 `POST /handovers`，先做前置检查——该托台所有许可必须是
+   `closed/released`（即所有已签出许可都确认结束），所有调姿单必须终态
+   （`completed` 或 `aborted` 确认复位；`failed` 须先中止回退）。不满足返回
+   `409 handover_not_settled` 并列出未结许可/作业。落单后把 `offer`（含清单）
+   推给接收台 `/handovers/peer/offer`，接收台落 `offered`。
+2. **确认接收**：接收台值班员 `POST /handovers/{id}/accept`（接收台须确认），
+   落 `accepted` 并回调交侧 `peer/accepted`；回调丢失时交侧 `retry` 重发 offer，
+   接收台在 offer 响应里回放当前 `accepted`，同样收敛。
+3. **提交 cutover**：交侧 `POST /handovers/{id}/commit`，把清单与新 epoch 发给
+   接收台 `peer/commit`。接收台在**一个事务**内把清单装入自己的
+   `equipment/constraints/station_runtime`、置自己为控制者、交接单 `committed`；
+   提交后逐站调用 `/station/config`（切 `dispatch_url` 为本台、写 `control_epoch`）
+   并 `/station/sync` 排空旧台账（旧代次事件被归档隔离）。站掉线只记录
+   `activation` 失败项，可由 `POST /handovers/{id}/retry` 重切，不回滚交接。
+4. **收敛**：交侧按 commit 响应（或 retry 重投，接收台按交接号幂等回放）置
+   `committed`，并把自己的托台行改为 `i_control=0`。此后只有接收台能对该托台
+   签发/收回/调姿/改配置；旧台所有变更返回 `409 control_not_held`，消息重发队列
+   也跳过该托台（响应里的 `fenced`）。成功后旧台可以关机。
+5. **取消竞争**：值班员 `POST /handovers/{id}/cancel`。取消与提交在接收台的
+   同一把服务锁 + 事务上按到达顺序 CAS 仲裁，**只有一个终局**：
+   - 接收台已 `committed` → 取消回执 `state=committed / cancel_accepted=false`，
+     交侧收敛 `committed`（取消失败，交接成功）；
+   - 接收台先 `canceled` → 迟到的 commit 得到 `canceled / commit_accepted=false`
+     且不安装配置，交侧收敛 `canceled`，托台仍由交出台控制，可立即继续操作。
+   - 提交响应/取消响应丢失时状态为“结果未知”，`retry` 幂等重投并对账，绝不靠超时猜。
+6. **交回**：`committed/canceled` 都是终局，不能在原单上逆转；把托台交回原台
+   必须由当前控制台用**新操作号另办一张交接**（epoch 再 +1）。
+
+### HTTP 走查（两台调度台 + 两个现场站）
+
+```bash
+# 起两台调度台（各自库文件、稳定台号与对外 URL）
+python3 -m leveling.cli dispatch --database data/d1.sqlite3 --port 18080 \
+  --desk-id DESK-WAREHOUSE --desk-name 库房调度台 --public-url http://127.0.0.1:18080
+python3 -m leveling.cli dispatch --database data/d2.sqlite3 --port 18090 \
+  --desk-id DESK-LOADING --desk-name 装车区调度台 --public-url http://127.0.0.1:18090
+# 现场站仍用原进程/原库（示例 A/B），启动方式不变
+python3 -m leveling.cli station --database data/station-A.sqlite3 --port 18081 \
+  --public-url http://127.0.0.1:18081
+```
+
+```bash
+# d1 登记托台（一次性；交接本身不需要再登记）
+curl -s localhost:18080/supports -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"init",
+  "supports":[
+    {"code":"A","machine_lo":0,"machine_hi":20,"initial_h":10,"url":"http://127.0.0.1:18081"},
+    {"code":"B","machine_lo":0,"machine_hi":20,"initial_h":10,"url":"http://127.0.0.1:18082"}],
+  "constraints":[{"a":"A","b":"B","max_diff":6}]}'
+
+# 交接前把许可/作业结清（示例：结束 A 的许可）
+curl -s localhost:18080/licenses/P-A-xxxx -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"end-a","mode":"end"}'
+curl -s localhost:18080/ops/end-a        # 等到 status=accepted
+
+# 1) d1 指定 d2 为接收台
+curl -s localhost:18080/handovers -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"ho-1","receiver_url":"http://127.0.0.1:18090",
+  "receiver_id":"DESK-LOADING","receiver_name":"装车区调度台"}'
+# -> 202，记下手交接单 HO-xxxxxxxxxxxx
+
+# 2) d2 查看到要约并由值班员确认接收
+curl -s localhost:18090/handovers/HO-xxxxxxxxxxxx
+curl -s localhost:18090/handovers/HO-xxxxxxxxxxxx/accept -X POST \
+  -H 'Content-Type: application/json' -d '{"op_id":"accept-1"}'
+
+# 3) d1 提交；若响应丢失，循环 retry 直到双方 committed
+curl -s localhost:18080/handovers/HO-xxxxxxxxxxxx/commit -X POST \
+  -H 'Content-Type: application/json' -d '{"op_id":"commit-1"}'
+curl -s localhost:18080/handovers/HO-xxxxxxxxxxxx/retry -X POST -d '{}'
+curl -s localhost:18090/handovers/HO-xxxxxxxxxxxx      # state=committed, epoch=2
+
+# 4) 旧台可关机；d2 直接指挥原站（站端地址来自清单，回报地址已切到 d2）
+curl -s localhost:18090/licenses -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"load-L1","support":"A","lo":10,"hi":12}'
+curl -s localhost:18081/station/claim -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"claim-1","permit_no":"P-A-..."}'
+curl -s localhost:18081/station/move -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"move-1","target_h":12,"permit_no":"P-A-..."}'
+curl -s localhost:18090/adjustments -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"adj-load","max_step":1,"points":[{"support":"A","target_h":13}]}'
+
+# 5) 交回原台：d1 用同库重启后，由 d2 另办一张交接（epoch=3）
+curl -s localhost:18090/handovers -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"ho-back","receiver_url":"http://127.0.0.1:18080",
+  "receiver_id":"DESK-WAREHOUSE"}'
+curl -s localhost:18080/handovers/HO-yyyy/accept -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"accept-back"}'
+curl -s localhost:18090/handovers/HO-yyyy/commit -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"commit-back"}'
+
+# 6) 值班员取消未办结交接（竞争恢复用）
+curl -s localhost:18080/handovers/HO-zzz/cancel -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"cancel-1","reason":"调度员改期"}'
+```
+
+双方与现场站重启后：`GET /handovers/{id}` 查进度、`POST /handovers/{id}/retry`
+续推；交接协议消息按 `msg_id/handover_id` 幂等，乱序到达时状态 CAS 保证收敛。
+
+### 交接测试与演示
+
+- `python3 -m leveling.handover_demo`：进程内双台 + 两站，演完整主线，含用故障中继
+  丢弃提交确认、取消竞争仲裁、交回后迟到消息隔离（约 5 秒）。
+- `tests/test_handover.py`（9 个用例）：前置结清与暂停闸门、完整 cutover 后旧台
+  关机新台指挥许可+调姿、确认丢失 retry 收敛、提交/取消双向竞争、交回与迟到
+  回报/指令代次隔离、双台重启收敛、相同操作号。
+- `tests/test_handover_cross_process.py`：真起 5 个 CLI 进程（两调度台 + A/B 站），
+  杀掉旧台进程后新台完成许可往返与调姿，旧台同库重启查账，再交回并验证迟到消息。
+- `tests/handover_harness.py`：双台夹具与 `FaultRelay`（可丢请求/丢响应，确定性
+  制造确认丢失与竞争）。
+
 ## 演练场景（`python -m leveling.demo`）
 
 1. **失联微调**：A 领取 [5,15] 后链路全断，本地面板把高度 10 → 8 → 6 → 12；
@@ -235,6 +400,10 @@ tests/test_state_view.py     调度台能看到的关键状态
 tests/test_cross_process.py  真起 CLI 进程，验证独立库文件与进程重启
 tests/test_planner.py        调姿规划器：最短动作、交错移动、区间安全、无解说明
 tests/test_adjustment.py     调姿端到端：串行执行、冻结、失联中止回退、重启、幂等
+tests/test_handover.py       双调度台交接：前置结清、暂停闸门、cutover、确认丢失、
+                             取消竞争、交回、代次隔离、重启收敛、相同操作号
+tests/test_handover_cross_process.py  真 CLI 进程：旧台关机后新台指挥站端、交回与迟到消息
+tests/handover_harness.py    交接测试夹具（双台各自 SQLite + 故障中继 FaultRelay）
 ```
 
 ## 文件结构
@@ -247,8 +416,11 @@ leveling/
   ops.py              操作号幂等簿
   dispatch_store.py   调度台表结构与区间判定（含调姿单/步骤表）
   dispatch.py         调度台服务（含调姿状态机、中止回退）
-  station_store.py    现场站表结构（含调姿指令台账）
-  station.py          现场站服务（含 adj_move 本地持久幂等执行）
+  station_store.py    现场站表结构（含调姿指令台账、控制代次列）
+  station.py          现场站服务（含 adj_move 本地持久幂等执行、epoch 代次闸门）
+  handover_store.py   交接表结构/迁移：desk_meta、cradles、handovers、handover_msgs
+  handover.py         交接控制器：双方协议状态机、清单装台、站端切换、控制闸门与代次隔离
+  handover_demo.py    双调度台交接一键演示（含丢确认/取消竞争/交回迟到消息）
   demo.py             三场景演示
   cli.py / web.py / client.py / repump.py
 ```

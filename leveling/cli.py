@@ -27,9 +27,10 @@ def _logger(verbose):
     return emit
 
 
-def dispatch_app(database, timeout=5.0):
+def dispatch_app(database, timeout=5.0, desk_id=None, desk_name=None, public_url=None):
     conn = open_database(database)
-    return App(DispatchService(conn, http_timeout=timeout), "dispatch")
+    return App(DispatchService(conn, http_timeout=timeout, desk_id=desk_id,
+                               desk_name=desk_name, public_url=public_url), "dispatch")
 
 
 def station_app(database, public_url, timeout=3.0):
@@ -51,19 +52,28 @@ def main(argv=None):
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--public-url", default=None, help="现场站对外地址；默认按 host:port 生成")
+    parser.add_argument("--desk-id", default=None, help="调度台稳定台号（交接身份）；缺省首次生成并入库")
+    parser.add_argument("--desk-name", default=None, help="调度台名称，如 库房调度台/装车区调度台")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     data_dir = os.path.dirname(os.path.abspath(args.database))
     if data_dir:
         os.makedirs(data_dir, exist_ok=True)
     if args.role == "dispatch":
-        app = dispatch_app(args.database)
+        public_url = args.public_url or f"http://{args.host}:{args.port}"
+        app = dispatch_app(args.database, desk_id=args.desk_id,
+                           desk_name=args.desk_name, public_url=public_url)
     else:
         url = args.public_url or f"http://{args.host}:{args.port}"
         app = station_app(args.database, url)
     httpd = start_server(app, args.host, args.port, args.verbose)
+    identity = {}
+    if args.role == "dispatch":
+        identity = {"desk_id": app.service.handovers.desk_id,
+                    "desk_name": app.service.handovers.desk_name}
     print(json.dumps({"role": args.role, "database": args.database,
-                      "url": f"http://{args.host}:{args.port}"}, ensure_ascii=False))
+                      "url": f"http://{args.host}:{args.port}", **identity},
+                     ensure_ascii=False))
     sys.stdout.flush()
     try:
         run_forever(httpd)

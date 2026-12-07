@@ -15,12 +15,15 @@ CREATE TABLE IF NOT EXISTS equipment (
   confirmed_h INTEGER NOT NULL,
   confirmed_event INTEGER,
   confirmed_at REAL,
+  cradle_id TEXT NOT NULL DEFAULT 'default',
+  control_epoch INTEGER NOT NULL DEFAULT 1,
   updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS constraints (
   a TEXT NOT NULL,
   b TEXT NOT NULL,
   max_diff INTEGER NOT NULL,
+  cradle_id TEXT NOT NULL DEFAULT 'default',
   PRIMARY KEY (a, b)
 );
 CREATE TABLE IF NOT EXISTS licenses (
@@ -41,6 +44,8 @@ CREATE TABLE IF NOT EXISTS licenses (
   closed_h INTEGER,
   closed_event INTEGER,
   note TEXT,
+  cradle_id TEXT NOT NULL DEFAULT 'default',
+  epoch INTEGER NOT NULL DEFAULT 1,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -72,6 +77,7 @@ CREATE TABLE IF NOT EXISTS station_logs (
   to_h INTEGER,
   permit_no TEXT,
   kind TEXT NOT NULL DEFAULT 'move',
+  control_epoch INTEGER NOT NULL DEFAULT 1,
   at REAL,
   UNIQUE (station, event_id)
 );
@@ -98,6 +104,8 @@ CREATE TABLE IF NOT EXISTS adjustment_jobs (
   abort_requested INTEGER NOT NULL DEFAULT 0,
   abort_op_id TEXT,
   fail_reason TEXT,
+  cradle_id TEXT NOT NULL DEFAULT 'default',
+  epoch INTEGER NOT NULL DEFAULT 1,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );

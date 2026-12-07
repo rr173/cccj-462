@@ -25,6 +25,7 @@ from .dispatch_store import (
     support_interval,
 )
 from .errors import ApiError
+from .handover import operator_op_from_wire, wire_op_id
 from .model import canonical_pair, intervals_summary, require_int, require_interval, require_str, worst_distance
 from .ops import OpLog, canonical_fingerprint
 from .planner import NoSafePath, combination_count, plan_actions
@@ -61,11 +62,16 @@ def license_view(row):
 class DispatchService:
     """调度台。对外只读写自己的库，通过 HTTP 推送到现场站。"""
 
-    def __init__(self, conn, http_timeout=5.0):
+    def __init__(self, conn, http_timeout=5.0, desk_id=None, desk_name=None,
+                 public_url=None):
         self.conn = conn
         self.ops = OpLog(conn, "dispatch")
         self.http_timeout = http_timeout
+        self.public_url = public_url
         init_schema(conn)
+        from .handover import HandoverController
+        self.handovers = HandoverController(
+            self, desk_id=desk_id, desk_name=desk_name)
 
     # ---------- 路由 ----------
 
@@ -126,6 +132,8 @@ class DispatchService:
             return 200, self.full_state()
         if head == "ops" and len(parts) == 2 and method == "GET":
             return 200, self.op_status(parts[1])
+        if head in ("desk", "handovers"):
+            return self.handovers.route(method, parts, body)
         raise ApiError(404, "not_found", f"无此接口：{'/'.join(parts)}")
 
     # ---------- 登记与查询 ----------
@@ -136,6 +144,8 @@ class DispatchService:
         def do():
             ctx = Context(self.conn)
             with ctx.tx():
+                cradle_id = body.get("cradle_id") or "default"
+                self.handovers.require_control(cradle_id, "register_supports")
                 changed = []
                 for item in body.get("supports", []):
                     code = require_str(item.get("code"), "support.code")
@@ -156,15 +166,17 @@ class DispatchService:
                         raise ApiError(409, "license_open", f"支点 {code} 仍有未结束的许可，不能重新登记")
                     if existing is None:
                         self.conn.execute(
-                            "INSERT INTO equipment(code, name, url, machine_lo, machine_hi, confirmed_h, confirmed_event, confirmed_at, updated_at)"
-                            " VALUES (?,?,?,?,?,?,?,?,?)",
-                            (code, item.get("name"), item_url, lo, hi, h, None, now(), now()),
+                            "INSERT INTO equipment(code, name, url, machine_lo, machine_hi, confirmed_h, confirmed_event, confirmed_at, cradle_id, control_epoch, updated_at)"
+                            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                            (code, item.get("name"), item_url, lo, hi, h, None, now(),
+                             cradle_id, self.handovers.report_context(code)["epoch"], now()),
                         )
                         changed.append(code)
                     else:
                         self.conn.execute(
-                            "UPDATE equipment SET url=COALESCE(?, url), name=COALESCE(?, name), updated_at=? WHERE code=?",
-                            (item_url, item.get("name"), now(), code),
+                            "UPDATE equipment SET url=COALESCE(?, url), name=COALESCE(?, name),"
+                            " cradle_id=?, updated_at=? WHERE code=?",
+                            (item_url, item.get("name"), cradle_id, now(), code),
                         )
                 for pair in body.get("constraints", []):
                     a = require_str(pair.get("a"), "constraint.a")
@@ -188,9 +200,10 @@ class DispatchService:
                                            "调姿作业期间机械限位与差高限制冻结，不能新增或修改约束",
                                            details={"job_id": job["job_id"], "pair": [ca, cb]})
                     self.conn.execute(
-                        "INSERT INTO constraints(a,b,max_diff) VALUES (?,?,?) "
-                        "ON CONFLICT(a,b) DO UPDATE SET max_diff=excluded.max_diff",
-                        (ca, cb, limit),
+                        "INSERT INTO constraints(a,b,max_diff,cradle_id) VALUES (?,?,?,?) "
+                        "ON CONFLICT(a,b) DO UPDATE SET max_diff=excluded.max_diff,"
+                        " cradle_id=excluded.cradle_id",
+                        (ca, cb, limit, cradle_id),
                     )
                 equipment = {
                     row["code"]: dict(row)
@@ -242,7 +255,8 @@ class DispatchService:
             "license_occupancy": list(license_occupancy(self.conn, code)),
             "outstanding_recalls": [
                 {
-                    "op_id": m["op_id"].split(":", 1)[-1],
+                    "op_id": operator_op_from_wire(m["op_id"]),
+                    "wire_op_id": m["op_id"],
                     "kind": m["kind"],
                     "permit_no": m["permit_no"],
                     "payload": json.loads(m["payload"]),
@@ -274,6 +288,7 @@ class DispatchService:
             "from_h": row["from_h"],
             "to_h": row["to_h"],
             "permit_no": row["permit_no"],
+            "control_epoch": row["control_epoch"] if "control_epoch" in row.keys() else 1,
             "at": row["at"],
         }
 
@@ -309,6 +324,8 @@ class DispatchService:
                 eq = self.conn.execute("SELECT * FROM equipment WHERE code=?", (support,)).fetchone()
                 if eq is None:
                     raise ApiError(404, "unknown_support", f"支点 {support} 尚未登记")
+                cradle = self.handovers.require_control(eq["cradle_id"], "issue_license")
+                period_epoch = cradle["epoch"]
                 job = occupying_job(self.conn)
                 if job is not None and support in blocked_supports(self.conn, job):
                     raise ApiError(409, "adjustment_frozen",
@@ -346,18 +363,22 @@ class DispatchService:
                     # 同一操作号重放已在 ops.record 处理，不会走到这里
                     raise ApiError(409, "license_open", "许可已存在")
                 ts = now()
+                wire_op = wire_op_id(period_epoch, "issue", op_id)
                 cur = self.conn.execute(
                     "INSERT INTO licenses(support, lo, hi, base_h, permit_no, status, send_seq,"
-                    " last_effect_seq, last_effect_event, current_op, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " last_effect_seq, last_effect_event, current_op, cradle_id, epoch,"
+                    " created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (support, lo, hi, eq["confirmed_h"], permit_no, "issued", None,
-                     0, 0, None, ts, ts),
+                     0, 0, None, eq["cradle_id"], period_epoch, ts, ts),
                 )
                 msg_id, seq = enqueue_message(
-                    self.conn, support, "issue", op_id, f"issue:{op_id}", permit_no,
-                    {"op_id": f"issue:{op_id}", "kind": "issue", "permit_no": permit_no,
+                    self.conn, support, "issue", op_id, wire_op, permit_no,
+                    {"op_id": wire_op, "kind": "issue", "permit_no": permit_no,
                      "support": support,
-                     "lo": lo, "hi": hi, "base_h": eq["confirmed_h"]},
+                     "lo": lo, "hi": hi, "base_h": eq["confirmed_h"],
+                     "epoch": period_epoch, "cradle_id": eq["cradle_id"],
+                     "controller_desk_id": self.handovers.desk_id},
                 )
                 self.conn.execute(
                     "UPDATE licenses SET send_seq=?, updated_at=? WHERE id=?",
@@ -397,6 +418,8 @@ class DispatchService:
                 ).fetchone()
                 if lic is None:
                     raise ApiError(404, "unknown_permit", f"许可 {permit_no} 不存在")
+                self.handovers.require_control(lic["cradle_id"], "recall_license")
+                period_epoch = lic["epoch"] if "epoch" in lic.keys() else 1
                 if lic["status"] in ("closed", "released"):
                     raise ApiError(409, "license_closed", "该许可已结束，无法再收回",
                                   details={"permit_no": permit_no, "closed_h": lic["closed_h"]})
@@ -414,10 +437,12 @@ class DispatchService:
                 op_key = op_id
                 payload = {"op_id": op_key, "kind": "release" if mode == "shorten" else "end",
                            "permit_no": permit_no, "support": lic["support"], "mode": mode,
-                           "base_lo": lic["lo"], "base_hi": lic["hi"]}
+                           "base_lo": lic["lo"], "base_hi": lic["hi"],
+                           "epoch": period_epoch, "cradle_id": lic["cradle_id"],
+                           "controller_desk_id": self.handovers.desk_id}
                 if keep is not None:
                     payload["keep_lo"], payload["keep_hi"] = keep
-                msg_op = f"{mode}:{op_id}"
+                msg_op = wire_op_id(period_epoch, mode, op_id)
                 payload["op_id"] = msg_op
                 msg_id, seq = enqueue_message(self.conn, lic["support"],
                                               "release" if mode == "shorten" else "end",
@@ -463,6 +488,7 @@ class DispatchService:
             raise ApiError(400, "invalid_events", "events 必须是数组")
         ctx = Context(self.conn)
         applied = []
+        report_ctx = self.handovers.report_context(station)
         with ctx.tx():
             runtime = self.conn.execute("SELECT * FROM station_runtime WHERE station=?", (station,)).fetchone()
             if runtime is None:
@@ -476,7 +502,20 @@ class DispatchService:
                 if not isinstance(ev, dict) or not isinstance(ev.get("event_id"), int) \
                         or isinstance(ev.get("event_id"), bool):
                     continue
-                outcome = self._apply_event(station, ev)
+                apply_now, period_epoch = self.handovers.should_apply_report(report_ctx, ev)
+                if not apply_now:
+                    # 旧控制期间（或本台已不掌握该托台）的迟到回报：如实入档并归属
+                    # 原代次，但绝不改动当前高度、许可或作业状态。
+                    fresh = self._insert_log(station, ev, period_epoch)
+                    if fresh:
+                        applied.append({"event_id": ev["event_id"],
+                                        "action": ev.get("action"),
+                                        "status": "attributed_past_period",
+                                        "cradle_id": report_ctx["cradle_id"],
+                                        "control_epoch": period_epoch,
+                                        "current_epoch": report_ctx["epoch"]})
+                    continue
+                outcome = self._apply_event(station, ev, period_epoch)
                 if outcome is not None:
                     applied.append(outcome)
         # 持久确认落库后再推进：下一步入队与推送都在锁外按“无在途才发”判定，
@@ -493,33 +532,34 @@ class DispatchService:
         row = self.conn.execute("SELECT confirmed_h FROM equipment WHERE code=?", (station,)).fetchone()
         return row["confirmed_h"] if row else None
 
-    def _insert_log(self, station, ev):
+    def _insert_log(self, station, ev, control_epoch=1):
         existing = self.conn.execute(
             "SELECT 1 FROM station_logs WHERE station=? AND event_id=?", (station, ev["event_id"])
         ).fetchone()
         if existing:
             return False
         self.conn.execute(
-            "INSERT INTO station_logs(station, event_id, support, from_h, to_h, permit_no, kind, at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO station_logs(station, event_id, support, from_h, to_h, permit_no, kind,"
+            " control_epoch, at)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
             (station, ev["event_id"], station, ev.get("from_h"), ev.get("to_h"),
-             ev.get("permit_no"), ev.get("action", "move"), ev.get("at")),
+             ev.get("permit_no"), ev.get("action", "move"), control_epoch, ev.get("at")),
         )
         return True
 
-    def _apply_event(self, station, ev):
+    def _apply_event(self, station, ev, period_epoch=1):
         if not isinstance(ev, dict) or "event_id" not in ev:
             raise ApiError(400, "invalid_event", "事件缺少 event_id")
         event_id = int(ev["event_id"])
         action = ev.get("action")
         # 调姿动作不属于普通许可体系，走独立的作业状态机分支
         if action in ("adj_move", "adj_reject"):
-            fresh = self._insert_log(station, ev)
+            fresh = self._insert_log(station, ev, period_epoch)
             if not fresh:
                 return None
             return self._apply_adjustment_event(station, ev)
         permit_no = ev.get("permit_no")
-        fresh = self._insert_log(station, ev)
+        fresh = self._insert_log(station, ev, period_epoch)
         if not fresh:
             return None
         lic = None
@@ -585,11 +625,11 @@ class DispatchService:
         if not lic["current_op"]:
             return None
         row = self.conn.execute(
-            "SELECT * FROM messages WHERE op_id=? OR op_id=?"
+            "SELECT payload FROM messages WHERE permit_no=? AND kind='release'"
             " ORDER BY id DESC LIMIT 1",
-            (lic["current_op"], f"shorten:{lic['current_op']}"),
+            (lic["permit_no"],),
         ).fetchone()
-        if row is None or row["kind"] not in ("release",):
+        if row is None:
             return None
         payload = json.loads(row["payload"])
         if "keep_lo" not in payload or "keep_hi" not in payload:
@@ -710,9 +750,11 @@ class DispatchService:
 
     # ---------- 调姿作业 ----------
 
-    def _adj_job_id(self, op_id):
+    def _adj_job_id(self, op_id, epoch=1):
         digest = hashlib.sha256(f"adj|{op_id}".encode()).hexdigest()[:12]
-        return f"A-{digest}"
+        # 代次入号：同一操作号在不同控制期间（含交回原台后）生成不同作业单，
+        # 现场站的作业指令台账也按 (job_id, epoch) 隔离。
+        return f"A-e{int(epoch)}-{digest}"
 
     def _adj_msg_op(self, job_id, step_no):
         return f"adj:{job_id}:{step_no}"
@@ -778,6 +820,11 @@ class DispatchService:
                                    "上一张调姿单失败后尚未中止回退，不能开新单",
                                    details={"job_id": stale["job_id"],
                                             "status": stale["status"]})
+                first_row = self.conn.execute(
+                    "SELECT cradle_id FROM equipment WHERE code=?", (order[0],)).fetchone()
+                cradle_id = first_row["cradle_id"] if first_row is not None else "default"
+                cradle = self.handovers.require_control(cradle_id, "start_adjustment")
+                period_epoch = cradle["epoch"]
                 machines, start = {}, {}
                 for code in order:
                     eq = self.conn.execute(
@@ -815,17 +862,19 @@ class DispatchService:
                 except NoSafePath as exc:
                     return ("rejected", {"reason": exc.reason, "message": exc.message,
                                          "details": exc.details})
-                job_id = self._adj_job_id(op_id)
+                job_id = self._adj_job_id(op_id, period_epoch)
                 ts = now()
                 self.conn.execute(
                     "INSERT INTO adjustment_jobs(job_id, op_id, status, supports, targets, max_steps,"
-                    " start_heights, frozen, plan, abort_requested, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,0,?,?)",
+                    " start_heights, frozen, plan, abort_requested, cradle_id, epoch,"
+                    " created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?)",
                     (job_id, op_id, "executing", json.dumps(order, ensure_ascii=False),
                      json.dumps(targets, ensure_ascii=False), json.dumps(max_steps, ensure_ascii=False),
                      json.dumps(start, ensure_ascii=False),
                      json.dumps(frozen, ensure_ascii=False, sort_keys=True),
-                     json.dumps(actions, ensure_ascii=False), ts, ts),
+                     json.dumps(actions, ensure_ascii=False),
+                     cradle_id, period_epoch, ts, ts),
                 )
                 self._insert_forward_steps(job_id, actions)
             # 事务提交后再推送，失败只影响消息状态，不影响作业落库
@@ -921,6 +970,9 @@ class DispatchService:
             "from_h": step["from_h"], "to_h": step["to_h"],
             "delta": step["delta"], "max_step": step["max_step"],
             "machine_lo": eq["machine"][0], "machine_hi": eq["machine"][1],
+            "epoch": job["epoch"] if "epoch" in job.keys() else 1,
+            "cradle_id": job["cradle_id"] if "cradle_id" in job.keys() else "default",
+            "controller_desk_id": self.handovers.desk_id,
         }
         msg_id, send_seq = enqueue_message(
             self.conn, step["support"], "adj_move", msg_op, msg_op, None, payload,
@@ -1014,9 +1066,11 @@ class DispatchService:
                     raise ApiError(404, "unknown_adjustment", f"调姿单 {job_id} 不存在")
                 if job["status"] in ("completed", "aborted"):
                     return "done", {"job": self._job_view(job), "note": "作业已结束，中止幂等返回"}
-                # 失败作业也要能中止：转入 aborting，由 pump 把已确认的前进动作回退掉。
-                # 注意：绝不在此处置在途动作——它可能已经在站端执行，必须等真实结果
-                # 回报结清后再决定回退，不能凭超时猜定结果。
+                # 终态失败单的中止回退也属于作业办结；非终态作业必须仍由本台控制
+                if job["status"] not in ("failed",):
+                    self.handovers.require_control(
+                        job["cradle_id"] if "cradle_id" in job.keys() else "default",
+                        "abort_adjustment")
                 self.conn.execute(
                     "UPDATE adjustment_jobs SET abort_requested=1, abort_op_id=?,"
                     " status='aborting', updated_at=? WHERE job_id=?",
@@ -1038,6 +1092,10 @@ class DispatchService:
             job = job_by_id(self.conn, job_id)
             if job is None:
                 raise ApiError(404, "unknown_adjustment", f"调姿单 {job_id} 不存在")
+            if job["status"] not in ("completed", "aborted", "failed"):
+                self.handovers.require_control(
+                    job["cradle_id"] if "cradle_id" in job.keys() else "default",
+                    "retry_adjustment")
         result = self._pump_adjustment(job_id)
         return 200, dict(result, job=self.adjustment_view(job_id))
 
@@ -1210,9 +1268,14 @@ class DispatchService:
             " AND (? IS NULL OR station=?) ORDER BY id",
             (only, only),
         ).fetchall()
-        delivered, failed = [], []
+        delivered, failed, fenced = [], [], []
         urls = {}
         for row in rows:
+            if not self.handovers.station_delivery_allowed(row["station"]):
+                # 交接期间或本台已失去控制权：旧队列消息不再由本台下发，
+                # 它们归在原控制期间；新控制台凭自己的代次消息指挥站端。
+                fenced.append(row["op_id"])
+                continue
             url = urls.get(row["station"])
             if row["station"] not in urls:
                 url = self._station_url(row["station"])
@@ -1225,6 +1288,7 @@ class DispatchService:
         if job is not None and (only is None or only in json.loads(job["supports"])):
             adj = self._pump_adjustment(job["job_id"])
         return 200, {"attempted": len(rows), "delivered": delivered, "failed": failed,
+                     "fenced": fenced,
                      "pending": len(self.list_messages(status="pending")),
                      "adjustment": adj}
 
@@ -1235,6 +1299,9 @@ class DispatchService:
         url = require_str(body.get("url"), "url")
         ctx = Context(self.conn)
         with ctx.tx():
+            eq = self.conn.execute("SELECT cradle_id FROM equipment WHERE code=?", (station,)).fetchone()
+            cid = eq["cradle_id"] if eq is not None else "default"
+            self.handovers.require_control(cid, "redirect")
             self.conn.execute("UPDATE equipment SET url=?, updated_at=? WHERE code=?", (url, now(), station))
             self.conn.execute(
                 "INSERT INTO station_runtime(station, url) VALUES (?,?)"
@@ -1309,8 +1376,10 @@ class DispatchService:
         for code in [r["code"] for r in self.conn.execute("SELECT code FROM equipment ORDER BY code")]:
             supports.append(self.support_state(code))
         job = occupying_job(self.conn)
-        return {"supports": supports, "constraints": self.constraints(),
+        return {"desk": self.handovers.desk_view(),
+                "supports": supports, "constraints": self.constraints(),
                 "licenses": self.list_licenses(), "messages": self.list_messages(),
                 "events": self.list_events(),
                 "active_adjustment": self._job_view(job) if job is not None else None,
-                "adjustments": self.list_adjustments()}
+                "adjustments": self.list_adjustments(),
+                "handovers": [self.handovers.view(r) for r in self.handovers.list_rows()]}

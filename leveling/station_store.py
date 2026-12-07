@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS permits (
   closed_h INTEGER,
   stop_h INTEGER,
   recall_op TEXT,
+  epoch INTEGER NOT NULL DEFAULT 0,
   updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS events (
   from_h INTEGER,
   to_h INTEGER,
   extra TEXT,
+  epoch INTEGER NOT NULL DEFAULT 0,
   at REAL NOT NULL,
   reported INTEGER NOT NULL DEFAULT 0
 );
@@ -54,6 +56,7 @@ CREATE TABLE IF NOT EXISTS adj_commands (
   payload TEXT NOT NULL,
   outcome TEXT NOT NULL,
   event_id INTEGER,
+  epoch INTEGER NOT NULL DEFAULT 0,
   applied_at REAL NOT NULL
 );
 """
@@ -61,6 +64,11 @@ CREATE TABLE IF NOT EXISTS adj_commands (
 
 def init_schema(conn):
     conn.executescript(SCHEMA)
+    # 旧库平滑补列（新库建表语句已含）。
+    from .handover_store import add_column
+    add_column(conn, "permits", "epoch", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "events", "epoch", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "adj_commands", "epoch", "INTEGER NOT NULL DEFAULT 0")
 
 
 def get_conf(conn, key, default=None):
